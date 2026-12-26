@@ -130,14 +130,16 @@ try {
   // Exercise the packaged source outside Git, with its published lockfile and
   // no registry access. Each target has already populated its Cargo cache.
   const installTarget = join(work, "cargo-target");
-  if (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted") {
+  // Standalone callers may have a distro Cargo without rustup's +toolchain syntax.
+  const hosted=process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+  if (hosted) {
     const intermediate = join(process.env.RUNNER_TEMP, "autoreview-cargo-intermediates");
     assert.equal(process.env.CARGO_BUILD_BUILD_DIR, intermediate);
     // Force Cargo to compile the archive's own crate and build script. Only
     // locked dependencies can be reused from earlier builds on this runner.
     exec("cargo", ["+stable", "clean", "--release", "-p", "openclaw-autoreview", "--target-dir", installTarget], join(work,crate));
   }
-  exec("cargo", ["+stable", "install", "--offline", "--locked", "--profile", "release", "--path", join(work, crate), "--root", installed, "--target-dir", installTarget], work);
+  exec("cargo", [...(hosted?["+stable"]:[]), "install", "--offline", "--locked", "--profile", "release", "--path", join(work, crate), "--root", installed, "--target-dir", installTarget], work);
   assert.equal(sha(native),info.executable_sha256,"packaged Cargo install changed the qualification input");
   const installedExe = join(installed, "bin", exe);
   const installedInfo = JSON.parse(exec(installedExe, ["--build-info"], installed));
@@ -153,6 +155,9 @@ try {
     const smoke=join(root,"scripts/check-native-review.mjs");
     for (const entry of [installedExe,launcher,join(unpackedSkill,skill.entrypoint)]) {
       console.log(basename(entry)+": "+exec(process.execPath,[smoke,"--installed-smoke",entry,vendor,git],work).trim());
+      if(entry===installedExe) console.log(JSON.stringify({canonical_crate_sha256:sha(cratePath),
+        source_revision:installedInfo.source_revision,target:installedInfo.target,
+        executable_sha256:installedInfo.executable_sha256,skill_verified:true,installed_smoke:true}));
     }
   }
   const captureArgs = ["capture", "--commit", commit, "--path", "LICENSE"];
