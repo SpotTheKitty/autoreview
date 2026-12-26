@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A disposable hosted runner is the owner of this tap and both qualifications.
+# This tap and its kegs belong to the disposable qualification runner.
 test "${GITHUB_ACTIONS:-}" = true
 artifacts="$(cd "$1" && pwd)"
 platform="$(node -p 'process.platform + "-" + process.arch')"
@@ -77,16 +77,38 @@ tap="$(brew --repository openclaw/tap)"
 formula="$tap/Formula/autoreview.rb"
 mkdir -p "$tap/Formula"
 curl --fail --silent --show-error --location \
-  https://raw.githubusercontent.com/openclaw/homebrew-tap/e3517f5ce520495d75e4fac7d9d9aa3becfcf10c/Formula/autoreview.rb \
+  https://raw.githubusercontent.com/openclaw/homebrew-tap/6ea70ae5ed3c060733fd1d1ad5cde4bb9af10548/Formula/autoreview.rb \
   --output "$hold/published.rb"
+node packaging/homebrew/formula.mjs --rehearse "$version" "$archive" "$sum" "$platform" > "$hold/native.rb"
+cp "$hold/native.rb" "$formula"
+installed="$(brew --prefix)/bin/autoreview"
+[[ ! -e "$installed" && ! -L "$installed" ]]
+rack="$(brew --cellar openclaw/tap/autoreview)"
+[[ ! -e "$rack" && ! -L "$rack" ]]
+brew install openclaw/tap/autoreview
+cmp "$artifacts/autoreview" "$installed"
+brew test openclaw/tap/autoreview
+native_keg="$(cd "$(brew --prefix openclaw/tap/autoreview)" && pwd -P)"
+copy="$hold/native copy"
+link="$hold/native link"
+"$installed" skill export --dir "$copy" >/dev/null
+"$installed" skill export --dir "$link" --symlink >/dev/null
+test ! -L "$copy"
+test -L "$link"
+brew uninstall openclaw/tap/autoreview
+test ! -e "$native_keg"
+[[ ! -e "$installed" && ! -L "$installed" ]]
+# The directory link must still run its own helper once the originating keg is gone.
+node scripts/check-native-review.mjs --installed-smoke "$link/scripts/autoreview" "$2" "$3"
+echo "Homebrew $platform clean native install and post-uninstall review passed"
+
 cp "$hold/published.rb" "$formula"
 brew install openclaw/tap/autoreview
-installed="$(brew --prefix)/bin/autoreview"
 previous="autoreview source-sha256:d4bb9f572407ede62c0a244ca37c4f32c0be511d04741a337e06603b9f8968cb"
 test "$("$installed" --version)" = "$previous"
 old_skill="$(brew --prefix autoreview)/libexec/skills/autoreview"
 cp -R "$old_skill" "$hold/registered-skill"
-node packaging/homebrew/formula.mjs --rehearse "$version" "$archive" "$sum" "$platform" > "$formula"
+cp "$hold/native.rb" "$formula"
 brew upgrade openclaw/tap/autoreview
 expected="$(shasum -a 256 "$artifacts/autoreview" | cut -d' ' -f1)"
 test "$("$installed" --version)" = "autoreview source-sha256:$expected"
@@ -99,6 +121,11 @@ brew uninstall --force openclaw/tap/autoreview
 cp "$hold/published.rb" "$formula"
 brew install openclaw/tap/autoreview
 test "$("$installed" --version)" = "$previous"
+brew test openclaw/tap/autoreview
 python_bin="$(brew --prefix python@3.14)/bin/python3.14"
 test "$("$python_bin" "$hold/registered-skill/scripts/autoreview" --version)" = "$previous"
 test "$("$python_bin" "$(brew --prefix autoreview)/libexec/skills/autoreview/scripts/autoreview" --version)" = "$previous"
+for selection in "$copy" "$link"; do
+  "$artifacts/autoreview" skill verify --dir "$selection" >/dev/null
+done
+echo "Homebrew $platform upgrade and rollback to v0.12.0 preserved both native selections"
