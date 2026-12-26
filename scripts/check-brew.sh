@@ -4,13 +4,18 @@ set -euo pipefail
 # A disposable hosted runner is the owner of this tap and both qualifications.
 test "${GITHUB_ACTIONS:-}" = true
 artifacts="$(cd "$1" && pwd)"
-archives=("$artifacts"/autoreview-*-darwin-*.tar.gz)
+platform="$(node -p 'process.platform + "-" + process.arch')"
+case "$platform" in
+  darwin-arm64|darwin-x64|linux-arm64|linux-x64) ;;
+  *) echo "Unsupported Homebrew qualification platform: $platform" >&2; exit 1 ;;
+esac
+archives=("$artifacts"/autoreview-*-"$platform".tar.gz)
 test "${#archives[@]}" -eq 1
 archive="${archives[0]}"
+test -f "$archive"
 sum="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
 version="$("$artifacts/autoreview" --build-info | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).version)')"
-platform="darwin-$(node -p process.arch)"
-export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ANALYTICS=1
 hold="$(mktemp -d)"
 launcher=""
 restore() {
@@ -25,6 +30,25 @@ restore() {
   rm -r -- "$hold"
 }
 trap restore EXIT
+if [[ "$platform" == linux-* ]]; then
+  # Hosted images may omit Brew or leave it outside PATH. Only bootstrap an
+  # absent default prefix; never repair a partial or alternate installation.
+  brew_bin=/home/linuxbrew/.linuxbrew/bin/brew
+  if [[ ! -x "$brew_bin" ]]; then
+    test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+    if command -v brew >/dev/null 2>&1 || [[ -e /home/linuxbrew/.linuxbrew || -L /home/linuxbrew/.linuxbrew ]]; then
+      echo "Homebrew bootstrap requires an absent default prefix and no alternate Brew" >&2
+      exit 1
+    fi
+    curl --fail --silent --show-error --location \
+      https://raw.githubusercontent.com/Homebrew/install/1df8e3f87f3a84ebc3ec2ebde1e17fcd44909b68/install.sh \
+      --output "$hold/install.sh"
+    echo "1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b  $hold/install.sh" | shasum -a 256 --check
+    NONINTERACTIVE=1 /bin/bash "$hold/install.sh"
+  fi
+  eval "$("$brew_bin" shellenv)"
+  test "$(brew --prefix)" = /home/linuxbrew/.linuxbrew
+fi
 if [[ "$platform" == darwin-x64 ]]; then
   test "${RUNNER_ENVIRONMENT:-}" = github-hosted
   driver="$(cd target/qualification-homebrew && pwd)"

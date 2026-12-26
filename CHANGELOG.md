@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Qualify Homebrew installation, native upgrade, installed reviews and Python rollback on Linux x64 and ARM64 alongside macOS. Hosted Linux images without Homebrew use a pinned official installer.
+
 * Codex commit, branch, and local reviews can run read-only shell commands in their private sandbox without an interactive approval prompt. Managed restrictions still apply.
 
 * Schedule weekly Cargo, npm, and GitHub Actions updates with seven-day cooldowns. The exact Codex and OpenClaw qualification pins move with their test fixtures.

@@ -191,7 +191,7 @@ jobs:
           # Both suites own their fixture repos, reviewers and loopback ports.
           node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
           capture_pid=$!
-          if [[ "$RUNNER_OS" == macOS ]]; then
+          if [[ "$RUNNER_OS" != Windows ]]; then
             bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)"
           fi
           claude=target/qualification-installed/claude
