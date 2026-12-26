@@ -82,6 +82,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Compare capture and terminal behavior to both pinned releases
+        id: reference
         shell: bash
         run: |
           native=target/release/autoreview
@@ -149,6 +150,7 @@ jobs:
           path: target/qualification-homebrew-core
           persist-credentials: false
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers
+        id: reviewers
         shell: bash
         env:
           OPERATOR_EXPECTATION: ${{ matrix.os == 'windows-2022' && 'server-2022-mxc-unavailable' || '' }}
@@ -183,6 +185,7 @@ jobs:
           source scripts/prepare-ci-codex.sh
           node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
           node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
+          echo "archives_ready=true" >> "$GITHUB_OUTPUT"
           archives=(target/distribution/autoreview-*.tar.gz)
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
@@ -244,17 +247,19 @@ jobs:
           echo "Qualification exits: operator=$operator_exit core=$core_exit capture=$capture_exit"
           (( operator_exit == 0 && core_exit == 0 && capture_exit == 0 ))
       - name: Compare native and released POSIX guest review outcomes
-        if: runner.os != 'Windows'
+        # Guest and loader proof can finish after an independent reviewer fails.
+        # Upload and attestation below still require every qualification to pass.
+        if: "!cancelled() && runner.os != 'Windows' && steps.reference.outcome == 'success'"
         run: |
           for ref in target/qualification-reference target/qualification-current; do
             node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview
           done
           node scripts/check-guest-cli.mjs target/release/autoreview
       - name: Measure near-limit handoff RSS and elapsed time
-        if: matrix.os == 'ubuntu-24.04'
+        if: "!cancelled() && matrix.os == 'ubuntu-24.04' && steps.reference.outcome == 'success'"
         run: node scripts/measure-handoff.mjs target/release/autoreview
       - name: Verify archive loading on Debian 12 and the OpenClaw sandbox base
-        if: runner.os == 'Linux'
+        if: "!cancelled() && runner.os == 'Linux' && steps.reviewers.outputs.archives_ready == 'true'"
         run: bash scripts/check-linux-abi.sh target/distribution
       - name: Retain qualified artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
