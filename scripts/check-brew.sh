@@ -83,9 +83,12 @@ node packaging/homebrew/formula.mjs --rehearse "$version" "$archive" "$sum" "$pl
 cp "$hold/native.rb" "$formula"
 installed="$(brew --prefix)/bin/autoreview"
 [[ ! -e "$installed" && ! -L "$installed" ]]
-rack="$(brew --cellar openclaw/tap/autoreview)"
+# A named Cellar lookup loads the formula. Let the fully qualified install be
+# the first command to select it, as on a fresh operator installation.
+rack="$(brew --cellar)/autoreview"
 [[ ! -e "$rack" && ! -L "$rack" ]]
 brew install openclaw/tap/autoreview
+test "$(brew --cellar openclaw/tap/autoreview)" = "$rack"
 cmp "$artifacts/autoreview" "$installed"
 brew test openclaw/tap/autoreview
 native_keg="$(cd "$(brew --prefix openclaw/tap/autoreview)" && pwd -P)"
