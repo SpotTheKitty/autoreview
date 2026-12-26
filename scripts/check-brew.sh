@@ -70,7 +70,9 @@ if [[ "$platform" == darwin-x64 ]]; then
   export HOMEBREW_NO_INSTALL_FROM_API=1
 fi
 test ! -e "$(brew --repository openclaw/tap)"
-brew tap-new openclaw/tap
+# tap-new commits the generated tap on runners with no Git user configured.
+HOMEBREW_GIT_NAME="Auto Review Fixture" HOMEBREW_GIT_EMAIL="review@example.invalid" \
+  brew tap-new openclaw/tap
 tap="$(brew --repository openclaw/tap)"
 formula="$tap/Formula/autoreview.rb"
 mkdir -p "$tap/Formula"
