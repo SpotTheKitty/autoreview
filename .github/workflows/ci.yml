@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Run both macOS architectures for Keychain qualification
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos_only && '["macos-15","macos-15-intel"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","macos-15-intel","windows-2022","windows-11-arm"]') }}
     runs-on: ${{ matrix.os }}
     # The slower runners exercise the full installed reviewer and both release
     # oracles. Keep failures bounded without truncating the remaining fixtures.
