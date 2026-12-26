@@ -370,6 +370,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.sign.outputs.revision }}
+          path: qualification-source
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 26.15.1
@@ -398,9 +403,41 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then exe=autoreview.exe; fi
           "./unpacked/$exe" skill verify --dir "$(pwd)/unpacked/skills/autoreview"
           npm install --no-audit --no-fund --ignore-scripts "@openclaw/autoreview@$VERSION"
-          npm exec --offline -- autoreview --build-info > npm-build.json
+          npm exec --offline --package="@openclaw/autoreview@$VERSION" -- autoreview --build-info > npm-build.json
           "./unpacked/$exe" --build-info > archive-build.json
           node -e 'const a=require("node:assert/strict");a.deepEqual(require("./npm-build.json"),require("./archive-build.json"));a.equal(require("./npm-build.json").source_revision,process.argv[1])' "$REVISION"
+      - name: Review and interrupt the published npm launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_dir="$PWD/qualification-source"
+          install_root=$(mktemp -d)
+          system_install=""
+          cleanup() {
+            rm -r -- "$install_root"
+            if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
+          }
+          trap cleanup EXIT
+          # Only the pinned native Codex distribution is needed for loopback reviews.
+          name="@openai/codex-$(node -p 'process.platform+"-"+process.arch')"
+          lock="$source_dir/scripts/qualification-packages/package-lock.json"
+          spec=$(node -p 'require(process.argv[1]).packages["node_modules/@openai/codex"].optionalDependencies[process.argv[2]]' "$lock" "$name")
+          (cd "$install_root" && npm install --ignore-scripts --no-audit --no-fund "$name@$spec")
+          node -e '
+            const assert = require("node:assert/strict");
+            const key = "node_modules/" + process.argv[3];
+            const expected = require(process.argv[1]).packages[key].integrity;
+            assert.match(expected, /^sha512-/);
+            assert.equal(require(process.argv[2]).packages[key].integrity, expected);
+          ' "$lock" "$install_root/package-lock.json" "$name"
+          exe=codex
+          if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
+          bins=("$install_root/node_modules/$name"/vendor/*/bin/"$exe")
+          [[ ${#bins[@]} == 1 && -x "${bins[0]}" ]]
+          codex_bin=${bins[0]}
+          source "$source_dir/scripts/prepare-ci-codex.sh"
+          node "$source_dir/scripts/check-native-review.mjs" --installed-smoke \
+            node_modules/@openclaw/autoreview/autoreview.cjs "$codex_bin" "$(command -v git)"
 
   npm-stable:
     needs: [sign, public-install]

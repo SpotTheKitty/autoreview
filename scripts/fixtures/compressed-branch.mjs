@@ -90,7 +90,7 @@ export async function qualifyCompressed({
     );
     if (format === "sql") {
       const before = requests();
-      const interrupted = await review("capture-interrupt", [], true, branch);
+      const interrupted = await review("capture-interrupt", [], process.platform === "win32" ? "SIGBREAK" : "SIGINT", branch);
       assert.equal(interrupted.code, 130, interrupted.diagnostic);
       assert.equal(interrupted.status.status, "interrupted");
       assert.equal(interrupted.status.report_produced, false);

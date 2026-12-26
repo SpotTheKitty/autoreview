@@ -23,7 +23,7 @@ import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
@@ -273,19 +273,32 @@ try {
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.excludesFile",ignore.replaceAll("\\","/")]);
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.autocrlf","true"]);
   Object.assign(env,{HOME:home,USERPROFILE:home,PATH:bin,CODEX_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture",AUTOREVIEW_UNRELATED_SECRET:"synthetic"});
+  const directEntry=npmLauncher ? [process.execPath,native] : [native];
+  let npmEntry;
   if (npmLauncher) {
-    if (win) copyFileSync(process.execPath,join(bin,"node.exe")); else symlinkSync(realpathSync(process.execPath),join(bin,"node"));
+    if (win) {
+      copyFileSync(process.execPath,join(bin,"node.exe"));
+      env.ComSpec=join(env.SystemRoot ?? env.SYSTEMROOT,"System32","cmd.exe");
+    } else symlinkSync(realpathSync(process.execPath),join(bin,"node"));
+    const npm=win ? [process.execPath,join(dirname(process.execPath),"node_modules","npm","bin","npm-cli.js")] :
+      [(process.env.PATH || "").split(delimiter).map(dir=>join(dir,"npm")).find(existsSync)];
+    assert.ok(npm[0],"installed npm client required");
+    // Select the installed wrapper while keeping the synthetic Git repo as npm exec's working directory.
+    npmEntry=[...npm,"--prefix",resolve(dirname(native),"../../.."),"exec","--offline","--","autoreview"];
   }
-  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo,overrides={})=>{
+  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo,overrides={},launcher=npmEntry ?? directEntry)=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
     const measured=!smoke && ["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
-    const exe=npmLauncher?process.execPath:consoleInterrupt || (win && measured)?shim:measured?"/usr/bin/time":native;
-    const measureArgs=win?["measure-native",native]:process.platform==="darwin"?["-l",native]:["-f","native_maxrss_kib=%M",native];
-    const prefix=npmLauncher?[native]:consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
+    const terminalGroup=Boolean(interrupt && !win && launcher===npmEntry);
+    const entry=[...launcher];
+    if (consoleInterrupt) entry.unshift(shim,"interrupt-console",interrupt);
+    else if (measured && win) entry.unshift(shim,"measure-native");
+    else if (measured) entry.unshift("/usr/bin/time",...(process.platform==="darwin"?["-l"]:["-f","native_maxrss_kib=%M"]));
+    const [exe,...prefix]=entry;
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model","gpt-6.1-sol"]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
-      {cwd,env:{...env,...overrides},stdio:["ignore","pipe","pipe"]});
+      {cwd,env:{...env,...overrides},detached:terminalGroup,stdio:["ignore","pipe","pipe"]});
     active=child;
     let diagnostic="", leakedTrace=false, visibleRedaction=false;
     for(const stream of [child.stdout,child.stderr]) {
@@ -315,9 +328,11 @@ try {
     const ended=once(child,"close");
     if(interrupt && !win) {
       for(let i=0; i<400 && !existsSync(ready) && child.exitCode===null; i++) await delay(50);
-      assert.ok(existsSync(ready),diagnostic); child.kill("SIGINT");
+      assert.ok(existsSync(ready),diagnostic);
+      if (terminalGroup) process.kill(-child.pid,interrupt);
+      else child.kill(interrupt);
     }
-    const [code]=await ended;active=null;
+    const [code,exitSignal]=await ended;active=null;
     if(code && !["mutation","scope","timeout","interrupt"].includes(kind)) {
       const log=existsSync(join(root,"vendor.log"))?readFileSync(join(root,"vendor.log"),"utf8"):"no vendor launch";
       const events=log.split("\n").map(s=>{try{return JSON.parse(s).type;}catch{return null;}}).filter(Boolean);
@@ -330,7 +345,7 @@ try {
       process.platform==="darwin" ? Number(diagnostic.match(/(\d+)\s+maximum resident set size/)?.[1]) :
       Number(diagnostic.match(/native_maxrss_kib=(\d+)/)?.[1])*1024;
     if(measured && code===0)assert.ok(rss>0,"missing native peak RSS sample");
-    return {code,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic,leakedTrace,visibleRedaction};
+    return {code,exitSignal,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic,leakedTrace,visibleRedaction};
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
@@ -423,7 +438,8 @@ try {
     await checkStalledDisplay();
     for (const kind of ["timeout","interrupt","auth-terminal"]) {
       const args=stageArgs(kind);
-      const run=await review(kind,args,kind==="interrupt");
+      const signal=kind==="interrupt" && (win?"SIGBREAK":"SIGINT");
+      const run=await review(kind,args,signal);
       assert.equal(run.code,kind==="interrupt"?130:1,run.diagnostic);
       const result=checkStage(args,kind==="timeout"?"engine_timeout":kind==="interrupt"?"interrupted":"returned");
       if(result && kind==="auth-terminal") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
@@ -507,13 +523,53 @@ try {
   writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","break threshold");
   writeFileSync(filename,"dirty working copy stays out of the review\n");
   const started=performance.now();
-  run=await review("findings",["--expect-findings","--prompt="+replayInstruction],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
+  let promptArg="--prompt="+replayInstruction;
+  if (win && npmEntry) {
+    // npm exec invokes cmd.exe on Windows. Carry multiline text across the batch shim in a file.
+    const promptFile="review instructions.txt";
+    writeFileSync(join(repo,promptFile),replayInstruction);
+    promptArg="--prompt-file="+promptFile;
+  }
+  run=await review("findings",["--expect-findings",promptArg],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
   if (smoke) {
     assert.equal(requests,2);
-    console.log(JSON.stringify({installed_entry:true,provider:"loopback",reviews:requests,
-      clean:true,findings:"discount.js:3",python_on_path:false}));
+    const receipt={installed_entry:true,provider:"loopback",reviews:requests,
+      clean:true,findings:"discount.js:3",python_on_path:false};
+    if (npmEntry) {
+      const prior=readFileSync(jsonPath);
+      const signals=win ? ["SIGINT","SIGBREAK"] : ["SIGINT","SIGTERM"];
+      receipt.interrupts={};
+      for (const [name,launcher] of Object.entries({launcher:directEntry,npm_exec:npmEntry})) {
+        const exits={};
+        for (const signal of signals) {
+          rmSync(statusPath,{force:true});
+          const interrupted=await review("interrupt",[],signal,undefined,repo,{},launcher);
+          const nativeExit=signal==="SIGTERM" ? 143 : 130;
+          assert.equal(interrupted.status?.status,"interrupted",name+" "+signal);
+          assert.equal(interrupted.status.reason,"interrupted");
+          assert.equal(interrupted.status.exit_code,nativeExit);
+          assert.equal(interrupted.status.signal_number,nativeExit-128);
+          assert.equal(interrupted.status.report_produced,false);
+          assert.deepEqual(readFileSync(jsonPath),prior);
+          if (launcher===npmEntry && !win && interrupted.code===null) {
+            assert.equal(interrupted.exitSignal,signal,interrupted.diagnostic);
+          } else if (launcher===npmEntry && win && interrupted.code!==nativeExit) {
+            // npm kills its cmd.exe child on Ctrl+C. Ctrl+Break can terminate npm itself.
+            // Require the native interruption above even when npm returns its own exit status.
+            assert.equal(interrupted.code,signal==="SIGINT" ? 1 : 0xC000013A,interrupted.diagnostic);
+          } else {
+            assert.equal(interrupted.code,nativeExit,interrupted.diagnostic);
+          }
+          exits[signal]=interrupted.code ?? interrupted.exitSignal;
+        }
+        receipt.interrupts[name]=exits;
+      }
+      await delay(4200);
+      assert.ok(!existsSync(orphan),"reviewer descendant survived launcher interruption");
+    }
+    console.log(JSON.stringify(receipt));
   } else {
   await qualifyReplay({root,repo,native,env,shim,behavior,commit:runGit("rev-parse","HEAD").toString().trim(),observations:replayObservations});
   await checkStream();
@@ -579,7 +635,7 @@ try {
   const timedStage=checkStage(timeoutStage,"engine_timeout");
   if(timedStage) assert.ok(timedStage.stdout_text_read && !timedStage.stdout_delivered_to_display);
   await checkStalledDisplay();
-  run=await review("interrupt",interruptStage,true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
+  run=await review("interrupt",interruptStage,win?"SIGBREAK":"SIGINT");assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
   checkStage(interruptStage,"interrupted");
   await delay(4200);assert.ok(!existsSync(orphan),"reviewer descendant survived termination");
   runGit("restore","--worktree","discount.js");

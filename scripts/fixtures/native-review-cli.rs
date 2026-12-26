@@ -55,6 +55,8 @@ fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
     #[link(name = "kernel32")]
     extern "system" {
         fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        fn GetConsoleProcessList(processes: *mut u32, count: u32) -> u32;
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
     if args[0] == "interrupt-console" {
         run(Command::new(env::current_exe().unwrap())
@@ -62,15 +64,33 @@ fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
             .arg("send-interrupt")
             .args(&args[1..]));
     }
-    let mut child = Command::new(&args[1])
-        .args(&args[2..])
-        .creation_flags(0x200) // CREATE_NEW_PROCESS_GROUP
-        .spawn()
-        .unwrap();
+    let ctrl_c = args[1] == "SIGINT";
+    assert!(ctrl_c || args[1] == "SIGBREAK");
+    // Refuse to drive a shared or missing console, including a manual invocation.
+    let mut attached_pid = 0;
+    assert_eq!(unsafe { GetConsoleProcessList(&mut attached_pid, 1) }, 1);
+    assert_eq!(attached_pid, std::process::id());
+    // A runner shell can ignore Ctrl+C and pass that attribute to descendants,
+    // even across CREATE_NEW_CONSOLE. Model an interactive foreground console.
+    assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+    static RECEIVED_CTRL_C: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    extern "system" fn keep_driver_alive(event: u32) -> i32 {
+        if event == 0 {
+            RECEIVED_CTRL_C.store(true, std::sync::atomic::Ordering::Release);
+        }
+        i32::from(event == 0)
+    }
+    assert_ne!(unsafe { SetConsoleCtrlHandler(Some(keep_driver_alive), 1) }, 0);
+    let mut command = Command::new(&args[2]);
+    if !ctrl_c {
+        command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP disables Ctrl+C.
+    }
+    let mut child = command.args(&args[3..]).spawn().unwrap();
     for _ in 0..1200 {
         if std::path::Path::new(env!("TEST_READY")).exists() {
-            // CTRL_BREAK_EVENT addresses only the native process group just created.
-            assert_ne!(unsafe { GenerateConsoleCtrlEvent(1, child.id()) }, 0);
+            let (event, group) = if ctrl_c { (0, 0) } else { (1, child.id()) };
+            assert_ne!(unsafe { GenerateConsoleCtrlEvent(event, group) }, 0);
             break;
         }
         if let Some(status) = child.try_wait().unwrap() {
@@ -78,7 +98,11 @@ fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    std::process::exit(child.wait().unwrap().code().unwrap_or(1));
+    let status = child.wait().unwrap();
+    if ctrl_c {
+        assert!(RECEIVED_CTRL_C.load(std::sync::atomic::Ordering::Acquire), "private console did not receive Ctrl+C");
+    }
+    std::process::exit(status.code().unwrap_or(1));
 }
 fn main() {
     let mut args: Vec<_> = env::args_os().skip(1).collect();

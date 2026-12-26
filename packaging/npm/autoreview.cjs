@@ -17,10 +17,15 @@ try {
 }
 
 const child = spawn(executable, process.argv.slice(2), { stdio: "inherit" });
-const forward = new Map();
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  const listener = () => child.kill(signal);
-  forward.set(signal, listener);
+const signalListeners = new Map();
+const windows = process.platform === "win32";
+for (const signal of windows ? ["SIGINT", "SIGBREAK"] : ["SIGINT", "SIGTERM"]) {
+  // Windows delivers the console event to both attached processes. Wait for
+  // the native exit status; child.kill() would terminate it during cleanup.
+  const listener = () => {
+    if (!windows) child.kill(signal);
+  };
+  signalListeners.set(signal, listener);
   process.on(signal, listener);
 }
 child.on("error", (error) => {
@@ -28,7 +33,7 @@ child.on("error", (error) => {
   process.exitCode = 1;
 });
 child.on("exit", (code, signal) => {
-  for (const [name, listener] of forward) process.removeListener(name, listener);
+  for (const [name, listener] of signalListeners) process.removeListener(name, listener);
   if (signal) process.kill(process.pid, signal);
   else process.exitCode = code ?? 1;
 });
