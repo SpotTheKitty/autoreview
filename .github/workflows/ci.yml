@@ -250,11 +250,26 @@ jobs:
         # Guest and loader proof can finish after an independent reviewer fails.
         # Upload and attestation below still require every qualification to pass.
         if: "!cancelled() && runner.os != 'Windows' && steps.reference.outcome == 'success'"
+        shell: bash
         run: |
+          # Each suite owns its repository and handoff directory. Join every
+          # child so a passing comparison cannot hide another suite's failure.
+          pids=()
           for ref in target/qualification-reference target/qualification-current; do
-            node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview
+            node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview &
+            pids+=("$!")
           done
-          node scripts/check-guest-cli.mjs target/release/autoreview
+          node scripts/check-guest-cli.mjs target/release/autoreview &
+          pids+=("$!")
+          suites=(v0.9.1 v0.12.0 guest-cli)
+          result=0
+          for i in "${!pids[@]}"; do
+            status=0
+            wait "${pids[i]}" || status=$?
+            echo "POSIX guest ${suites[i]} exit=$status"
+            if (( status != 0 )); then result=1; fi
+          done
+          exit "$result"
       - name: Measure near-limit handoff RSS and elapsed time
         if: "!cancelled() && matrix.os == 'ubuntu-24.04' && steps.reference.outcome == 'success'"
         run: node scripts/measure-handoff.mjs target/release/autoreview
