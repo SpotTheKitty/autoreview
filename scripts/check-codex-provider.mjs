@@ -450,11 +450,16 @@ try {
     // Codex login status checks saved authentication independently of an exec
     // API key. The selected provider must receive only its own credential.
     env.CODEX_API_KEY = "synthetic-unselected-key";
-    const loggedOut = await scenario("logged-out");
-    completed(loggedOut.result);
-    assert.deepEqual(loggedOut.launches, ["login-status", "exec"]);
-    assert.equal(loggedOut.usedHelper, true);
-    assert.equal(loggedOut.status.usage.attempts, 1);
+    for (const [name, config] of [
+      ["logged-out", routeConfig(url)],
+      ["ephemeral-logout", 'cli_auth_credentials_store="ephemeral"\n' + routeConfig(url)],
+    ]) {
+      const loggedOut = await scenario(name, [], config);
+      completed(loggedOut.result);
+      assert.deepEqual(loggedOut.launches, ["login-status", "exec"]);
+      assert.equal(loggedOut.usedHelper, true);
+      assert.equal(loggedOut.status.usage.attempts, 1);
+    }
     delete env.CODEX_API_KEY;
     writeFileSync(login, JSON.stringify({OPENAI_API_KEY:"unselected-auth-marker"}), {mode:0o600});
     for (const name of ["auth-denied","unsupported"]) {

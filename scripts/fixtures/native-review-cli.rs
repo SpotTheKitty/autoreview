@@ -190,7 +190,6 @@ fn main() {
         let fixture_root = Path::new(env!("TEST_BEHAVIOR")).parent().unwrap();
         let external = fixture_root.join("operator-home").join(".codex").canonicalize().unwrap();
         let active = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap()).canonicalize().unwrap();
-        assert_eq!(active, external);
         let store_flag = format!("cli_auth_credentials_store=\"{store}\"");
         assert!(args.iter().any(|a| a == store_flag.as_str()));
         assert!(args.iter().any(|a| a == "--ignore-user-config"));
@@ -207,10 +206,13 @@ fn main() {
             assert!(args.iter().any(|arg| arg == flag.as_str()));
         }
         if matches!(store, "keyring" | "auto") {
+            assert_eq!(active, external);
             fs::write(env!("TEST_READY"), store).unwrap();
             std::process::exit(1);
         }
         assert_eq!(store, "ephemeral");
+        assert_eq!(active, runtime.join("codex").canonicalize().unwrap());
+        assert!(!active.join("auth.json").exists());
     } else if behavior.starts_with("login-") {
         let private = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(fs::symlink_metadata(private.join("auth.json")).unwrap().file_type().is_symlink());

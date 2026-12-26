@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Isolate personal profile instructions during Codex ephemeral-store reviews. Saved-login status still uses the configured operator profile when selecting a fallback provider.
+
 * Qualify Homebrew installation, native upgrade, installed reviews and Python rollback on Linux x64 and ARM64 alongside macOS. Hosted Linux images without Homebrew use a pinned official installer.
 
 * Codex commit, branch, and local reviews can run read-only shell commands in their private sandbox without an interactive approval prompt. Managed restrictions still apply.

@@ -213,8 +213,19 @@ impl Login {
         self.linked || self.policy.store != "file"
     }
 
+    pub fn configure_status(&self, cmd: &mut Command) {
+        self.configure_exec(cmd);
+        // Login status loads the operator config. Its diagnostics distinguish
+        // unknown status from confirmed logout before provider selection.
+        if self.policy.store == "ephemeral" {
+            cmd.env("CODEX_HOME", &self.source);
+        }
+    }
+
     pub fn configure_exec(&self, cmd: &mut Command) {
-        if self.policy.store != "file" {
+        // Ephemeral credentials live in the Codex process. A new exec starts
+        // with an empty store and can keep global guides in the operator home.
+        if matches!(self.policy.store, "keyring" | "auto") {
             // The keyring key derives from canonical CODEX_HOME. All capability
             // probes and the workspace, state and logs retain their private roots.
             cmd.env("CODEX_HOME", &self.source);

@@ -87,6 +87,11 @@ const server=createServer(async(req,res)=>{
     }
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     const loginCase=readFileSync(behavior,"utf8");
+    const chunks=[]; let received=0;
+    for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
+    const bytes=Buffer.concat(chunks);
+    const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
+    loginState.checkInstructions?.(request);
     if(loginCase==="login-namespace-ephemeral-saved") {
       assert.equal(req.headers.authorization,undefined);
       loginState.unauthenticated++;
@@ -96,18 +101,13 @@ const server=createServer(async(req,res)=>{
     const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     assert.equal(req.headers.authorization,"Bearer "+bearer);
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
-    const chunks=[]; let received=0;
-    for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
-    const bytes=Buffer.concat(chunks);
-    const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
-    loginState.checkInstructions?.(request);
     const input=JSON.stringify(request.input);
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
     // A noninteractive POSIX review must be able to run an ordinary read in
     // its private shell. The tool result is the next request's evidence.
-    const shellProbe = kind === "login-file" && process.platform !== "win32";
+    const shellProbe = (kind === "login-file" || kind === "login-namespace-ephemeral-key") && process.platform !== "win32";
     const shellResult = shellProbe && request.input.find(item =>
       item.type === "function_call_output" && item.call_id === "private_home");
     if (shellResult) {

@@ -162,18 +162,29 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
       }
     }
     namespaceConfig("ephemeral");
+    writeFileSync(join(external, "AGENTS.md"), marker + "-ephemeral", { flag: "wx" });
+    let ephemeralRequests = 0;
+    state.checkInstructions = (request) => {
+      assert.ok(!JSON.stringify(request).includes(marker), "ephemeral review included personal instructions");
+      if (++ephemeralRequests === 1) writeFileSync(join(external, "AGENTS.override.md"), marker + "-ephemeral-refresh", { flag: "wx" });
+    };
     env.CODEX_API_KEY = "fixture";
     const beforeEphemeral = requests();
+    const keyedRequests = process.platform === "win32" ? 1 : 2;
     result = await review("login-namespace-ephemeral-key");
     assert.equal(result.code, 0, result.diagnostic);
-    assert.equal(requests(), beforeEphemeral + 1);
+    assert.equal(requests(), beforeEphemeral + keyedRequests);
     delete env.CODEX_API_KEY;
+    const previousEphemeralReport = readFileSync(jsonPath);
     const rejected = state.unauthenticated;
     result = await review("login-namespace-ephemeral-saved");
     assert.notEqual(result.code, 0);
     assert.ok(state.unauthenticated > rejected, "the stale saved file must not authenticate Codex");
     assert.equal(result.status.timed_out, false);
-    assert.equal(requests(), beforeEphemeral + 1);
+    assert.deepEqual(readFileSync(jsonPath), previousEphemeralReport);
+    assert.equal(requests(), beforeEphemeral + keyedRequests);
+    assert.equal(ephemeralRequests, keyedRequests + state.unauthenticated - rejected);
+    delete state.checkInstructions;
     assert.deepEqual(saved, readFileSync(auth));
     assert.equal(state.policy, beforePolicy);
     env.CODEX_API_KEY = "fixture";
@@ -206,6 +217,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         managed_policy_denial: true,
         credential_refresh_persisted: true,
         ephemeral_exec: true,
+        isolated_ephemeral_requests: ephemeralRequests,
         keyring_and_auto_launch_contract: true,
         os: process.platform,
       }),

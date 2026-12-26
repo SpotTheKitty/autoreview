@@ -114,10 +114,11 @@ fn main() {
     }
 
     let profile = fs::canonicalize(env::var_os("CODEX_HOME").unwrap()).unwrap();
-    assert_ne!(profile, fs::canonicalize(home.join(".codex")).unwrap());
     let fallback = env!("ROUTE_TEST_MODE") == "--auth-fallback";
     let exec = args.iter().any(|a| a == "exec");
     let login_status = args.windows(2).any(|a| a == ["login", "status"]);
+    let operator_status = login_status && fallback && fs::read_to_string(root.join("scenario")).unwrap() == "ephemeral-logout";
+    assert_eq!(profile == fs::canonicalize(home.join(".codex")).unwrap(), operator_status);
     let provider = args.iter().any(|a| a.starts_with("model_provider="));
     if !fallback || provider || (!exec && !login_status) {
         assert!(!profile.join("auth.json").exists());

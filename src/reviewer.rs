@@ -518,7 +518,7 @@ impl<'a> Runner<'a> {
         let mut cmd = self.command();
         self.isolation(&mut cmd);
         if let Some(login) = &self.codex_login {
-            login.configure_exec(&mut cmd);
+            login.configure_status(&mut cmd);
         }
         cmd.args(["login", "status"]);
         let mut missing = false;
