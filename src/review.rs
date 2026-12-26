@@ -2,7 +2,7 @@ use crate::plan::ReviewPlan;
 use crate::{
     commit::Repository,
     destination::{self, Outputs},
-    plan::{CAPTURE_LIMIT, PASS_LIMIT, Plan},
+    plan::{CAPTURE_LIMIT, Plan},
     reviewer, verdict,
 };
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ impl Options {
             bin: PathBuf::new(),
             timeout: Duration::MAX,
             budget: 512000,
-            max_passes: PASS_LIMIT,
+            max_passes: usize::MAX,
             dry: false,
             escape_non_utf8: false,
             review_deleted_images: false,
@@ -856,9 +856,9 @@ pub(crate) fn run_with_repository(
             "Datasets are supplementary evidence only. Report findings against changed files.\n",
         );
     }
-    let limit = opt.max_passes.min(PASS_LIMIT);
-    let mut plan = match &opt.review_batches {
-        Some(path) => ReviewPlan::Assigned(Box::new(crate::allocation::Allocation::prepare(
+    let limit = opt.max_passes;
+    let preparation = match &opt.review_batches {
+        Some(path) => crate::allocation::Allocation::prepare(
             &repo,
             &candidate,
             opt.base.as_deref().unwrap(),
@@ -866,11 +866,17 @@ pub(crate) fn run_with_repository(
             prefix,
             (opt.budget, limit),
             signal,
-        )?)),
-        None => ReviewPlan::Automatic(Plan::with_evidence(
-            &candidate, &repo, &evidence, prefix, opt.budget, limit,
-        )?),
+        )
+        .map(|plan| ReviewPlan::Assigned(Box::new(plan))),
+        None => Plan::with_evidence(
+            &candidate, &repo, &evidence, prefix, opt.budget, limit, signal,
+        )
+        .map(ReviewPlan::Automatic),
     };
+    if let Err(failure) = reviewer::interrupted(signal) {
+        return status.failed(failure, None);
+    }
+    let mut plan = preparation?;
     let evidence_hash = match &plan {
         ReviewPlan::Automatic(plan) => plan.evidence_hash,
         ReviewPlan::Assigned(plan) => {
@@ -967,7 +973,7 @@ pub(crate) fn run_with_repository(
             return status.failed(f, None);
         }
     }
-    let mut reports = Vec::with_capacity(plan.len());
+    let mut reports = Vec::new();
     let mut usage = Value::Null;
     let empty_records = std::collections::BTreeSet::new();
     for i in 0..plan.len() {
@@ -1042,7 +1048,7 @@ pub(crate) fn run_with_repository(
             }
         };
         let (paths, records) = match &plan {
-            ReviewPlan::Automatic(plan) => (&candidate.paths, &plan.passes[i].records),
+            ReviewPlan::Automatic(plan) => (&candidate.paths, plan.records(i)),
             ReviewPlan::Assigned(plan) => (plan.paths(i), &empty_records),
         };
         match verdict::classify(

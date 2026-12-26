@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {execFileSync, spawn} from "node:child_process";
+import {execFileSync, spawn, spawnSync} from "node:child_process";
 import {once} from "node:events";
 import {closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync} from "node:fs";
@@ -63,6 +63,23 @@ try {
     const base = runGit("rev-parse", "HEAD");
     writeSide("after ", size); runGit("commit", "-qam", "candidate");
     rmSync(receipts,{force:true}); rmSync(report,{force:true}); rmSync(status,{force:true});
+    if (size === 8) {
+      const dry = (...limits) => spawnSync(native, ["--mode","branch","--base",base,
+        "--engine","codex","--codex-bin",fixture,"--dry-run","--max-prompt-bytes","3000",...limits],
+        {env,cwd:repo,encoding:"utf8",timeout:120000});
+      const unlimited = dry();
+      assert.equal(unlimited.status,0,unlimited.stderr);
+      const count = Number(unlimited.stderr.match(/(\d+) review pass\(es\)/)?.[1]);
+      assert.ok(count > 4096,"scale fixture must cross the former pass ceiling");
+      const exact = dry("--max-review-passes",String(count));
+      assert.equal(exact.status,0,exact.stderr);
+      const refused = dry("--max-review-passes",String(count-1));
+      assert.equal(refused.status,1,refused.stderr);
+      assert.match(refused.stderr,/exceeds --max-review-passes/);
+      assert.ok(!existsSync(receipts),"planning started a reviewer pass");
+      assert.deepEqual(readdirSync(scratch), []);
+      console.log(JSON.stringify({planned_passes:count,reviewer_calls:0,rejected_pass_limit:count-1}));
+    }
     const start = performance.now();
     const child = spawn(native, ["--mode","branch","--base",base,"--engine","codex",
       "--codex-bin",fixture,"--dataset","evidence.txt","--json-output",report,"--status-output",status], {env,cwd:repo,stdio:["ignore","ignore","pipe"]});

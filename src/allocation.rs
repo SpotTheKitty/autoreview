@@ -544,6 +544,7 @@ impl Allocation {
             budget,
         };
         for i in 0..plan.passes.len() {
+            crate::plan::check_interrupt(signal)?;
             let bytes = plan.prompt(i)?;
             plan.passes[i].bytes = bytes.len();
             plan.passes[i].digest = hex::encode(Sha256::digest(&bytes));

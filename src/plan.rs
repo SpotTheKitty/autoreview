@@ -3,24 +3,48 @@ use crate::spool::read_range;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, io};
 
 pub const CAPTURE_LIMIT: usize = 64 << 20;
-pub const PASS_LIMIT: usize = 4096;
-pub const PASS_HEADER_BYTES: usize =
+const PASS_HEADER_BYTES: usize =
     "Pass 0000/0000. Review only the supplied changes. Other passes cover the rest.\n".len();
 
 #[derive(Debug)]
-struct Capacity(&'static str);
+struct Capacity {
+    reason: &'static str,
+    framing_growth: usize,
+}
+impl Capacity {
+    fn from_error(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
 impl fmt::Display for Capacity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.reason)
     }
 }
 impl std::error::Error for Capacity {}
 pub(crate) fn capacity_error(reason: &'static str) -> io::Error {
-    io::Error::other(Capacity(reason))
+    io::Error::other(Capacity {
+        reason,
+        framing_growth: 0,
+    })
+}
+
+pub(crate) fn check_interrupt(signal: &AtomicUsize) -> io::Result<()> {
+    if signal.load(Ordering::Relaxed) == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "review interrupted",
+        ))
+    }
 }
 
 fn batch_header(index: usize, total: usize) -> String {
@@ -70,14 +94,11 @@ impl FileSpan {
     }
 }
 
-#[derive(Clone)]
-pub struct Pass {
+struct Pass {
     range: Range<usize>,
     context: String,
-    digest: [u8; 32],
     suffix: Range<usize>,
-    pub records: BTreeSet<String>,
-    batch: usize,
+    records: BTreeSet<String>,
 }
 pub enum ReviewPlan {
     Automatic(Plan),
@@ -87,7 +108,7 @@ pub enum ReviewPlan {
 impl ReviewPlan {
     pub fn len(&self) -> usize {
         match self {
-            Self::Automatic(plan) => plan.passes.len(),
+            Self::Automatic(plan) => plan.len(),
             Self::Assigned(plan) => plan.len(),
         }
     }
@@ -100,7 +121,9 @@ impl ReviewPlan {
 }
 
 pub struct Plan {
-    pub passes: Vec<Pass>,
+    changes: Vec<Pass>,
+    count: usize,
+    digests: tempfile::SpooledTempFile,
     prefix: String,
     datasets: crate::evidence::Batches,
     spool: File,
@@ -162,6 +185,7 @@ struct Builder<'a> {
     limit: usize,
     passes: Vec<Pass>,
     cursor: usize,
+    signal: &'a AtomicUsize,
 }
 impl Builder<'_> {
     fn push(
@@ -171,6 +195,7 @@ impl Builder<'_> {
         records: BTreeSet<String>,
         suffix: Range<usize>,
     ) -> io::Result<()> {
+        check_interrupt(self.signal)?;
         if self.passes.len() >= self.limit {
             return Err(capacity_error("planned review exceeds --max-review-passes"));
         }
@@ -185,10 +210,8 @@ impl Builder<'_> {
         self.passes.push(Pass {
             range,
             context,
-            digest: [0; 32],
             suffix,
             records,
-            batch: 0,
         });
         Ok(())
     }
@@ -278,10 +301,20 @@ impl Plan {
         prefix: String,
         budget: usize,
         limit: usize,
+        signal: &AtomicUsize,
     ) -> io::Result<Self> {
         let (whole, minimum) = evidence.dataset_sizes()?;
+        let temp = crate::spool::temp_root(&repo.root)?;
         if whole == 0 {
-            return Self::build(candidate, prefix, budget, limit, Default::default());
+            return Self::build(
+                candidate,
+                prefix,
+                budget,
+                limit,
+                Default::default(),
+                &temp,
+                signal,
+            );
         }
         let available = budget.saturating_sub(prefix.len());
         let shared = available.saturating_sub(PASS_HEADER_BYTES + batch_header(0, 2).len());
@@ -312,18 +345,36 @@ impl Plan {
         }
         let mut last = capacity_error("evidence and changes exceed the prompt budget");
         for target in sizes {
-            let result = evidence
-                .datasets(repo, target, limit)
-                .and_then(|batches| Self::build(candidate, prefix.clone(), budget, limit, batches));
-            match result {
-                Err(e)
-                    if e.get_ref()
-                        .and_then(|cause| cause.downcast_ref::<Capacity>())
-                        .is_some() =>
-                {
-                    last = e
+            let mut share = target;
+            loop {
+                let result = evidence
+                    .datasets(repo, share, limit, signal)
+                    .and_then(|batches| {
+                        Self::build(
+                            candidate,
+                            prefix.clone(),
+                            budget,
+                            limit,
+                            batches,
+                            &temp,
+                            signal,
+                        )
+                    });
+                let error = match result {
+                    Ok(plan) => return Ok(plan),
+                    Err(e) => e,
+                };
+                let Some(capacity) = Capacity::from_error(&error) else {
+                    return Err(error);
+                };
+                // If actual ordinals grew, reclaim those exact bytes from the data
+                // share before trying a different change/data partition.
+                let adjusted = target.saturating_sub(capacity.framing_growth).max(minimum);
+                last = error;
+                if adjusted >= share {
+                    break;
                 }
-                other => return other,
+                share = adjusted;
             }
         }
         Err(last)
@@ -334,29 +385,97 @@ impl Plan {
         budget: usize,
         limit: usize,
         datasets: crate::evidence::Batches,
+        temp: &Path,
+        signal: &AtomicUsize,
     ) -> io::Result<Self> {
         let evidence = &candidate.evidence;
         let mut spool = evidence.reader()?;
-        let reserve = if datasets.count() > 1
-            || prefix.len() + evidence.len() + datasets.largest() > budget
-        {
+        let batches = datasets.count();
+        let batch_header_bytes = batch_header(batches - 1, batches).len();
+        let largest = datasets.largest();
+        let mut reserve = if batches > 1 {
+            pass_header(batches - 1, batches).len()
+        } else if prefix.len() + evidence.len() + largest > budget {
             PASS_HEADER_BYTES
         } else {
             0
         };
-        let usable = budget
-            .saturating_sub(reserve)
-            .saturating_sub(batch_header(0, datasets.count()).len())
-            .saturating_sub(datasets.largest());
+        // Four-digit headers cover ordinary reviews. Repartition when the
+        // actual total needs wider ordinals, before hashing or sending any pass.
+        let (changes, count) = loop {
+            let usable = budget
+                .saturating_sub(reserve)
+                .saturating_sub(batch_header_bytes)
+                .saturating_sub(largest);
+            let changes = Self::partition(
+                candidate,
+                &mut spool,
+                &prefix,
+                usable,
+                limit / batches,
+                signal,
+            )
+            .map_err(|error| {
+                if let Some(capacity) = Capacity::from_error(&error) {
+                    io::Error::other(Capacity {
+                        reason: capacity.reason,
+                        framing_growth: reserve.saturating_sub(PASS_HEADER_BYTES)
+                            + batch_header_bytes.saturating_sub(batch_header(0, 2).len()),
+                    })
+                } else {
+                    error
+                }
+            })?;
+            let count = changes.len() * batches; // partition enforced limit / batches
+            let required = pass_header(count - 1, count).len();
+            if required <= reserve {
+                break (changes, count);
+            }
+            reserve = required;
+        };
+        // Each data batch visits the same ordered changes. Keep their ranges
+        // and attribution once; spill fixed-size prompt hashes on large plans.
+        let mut plan = Self {
+            changes,
+            count,
+            digests: tempfile::spooled_tempfile_in(128 * 1024, temp),
+            datasets,
+            evidence_hash: evidence.digest(),
+            spool,
+            prefix,
+        };
+        for index in 0..count {
+            check_interrupt(signal)?;
+            let bytes = plan.prompt_bytes(index)?;
+            if bytes.len() > budget {
+                return Err(capacity_error(
+                    "rendered review pass exceeds --max-prompt-bytes",
+                ));
+            }
+            plan.digests.write_all(&Sha256::digest(bytes))?;
+        }
+        Ok(plan)
+    }
+
+    fn partition(
+        candidate: &Candidate,
+        spool: &mut File,
+        prefix: &str,
+        usable: usize,
+        limit: usize,
+        signal: &AtomicUsize,
+    ) -> io::Result<Vec<Pass>> {
+        let evidence = &candidate.evidence;
         let capacity = usable
             .checked_sub(prefix.len())
             .ok_or_else(|| capacity_error("review instructions exceed --max-prompt-bytes"))?;
         let mut builder = Builder {
-            prefix: &prefix,
-            evidence: &mut spool,
+            prefix,
+            evidence: spool,
             budget: usable,
             cursor: 0,
-            limit: limit / datasets.count(),
+            signal,
+            limit,
             passes: vec![],
         };
         let mut records = BTreeSet::new();
@@ -387,31 +506,20 @@ impl Plan {
         if pending < evidence.len() || builder.passes.is_empty() {
             builder.push(pending..evidence.len(), String::new(), records, 0..0)?;
         }
-        let mut passes = builder.passes;
-        let changes = passes.len();
-        for batch in 1..datasets.count() {
-            for i in 0..changes {
-                let mut pass = passes[i].clone();
-                pass.batch = batch;
-                passes.push(pass);
-            }
-        }
-        let mut plan = Self {
-            passes,
-            datasets,
-            evidence_hash: evidence.digest(),
-            spool,
-            prefix,
-        };
-        for index in 0..plan.passes.len() {
-            let bytes = plan.prompt_bytes(index)?;
-            plan.passes[index].digest = Sha256::digest(bytes).into();
-        }
-        Ok(plan)
+        Ok(builder.passes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn records(&self, index: usize) -> &BTreeSet<String> {
+        &self.changes[index % self.changes.len()].records
     }
 
     fn prompt_bytes(&mut self, index: usize) -> io::Result<Vec<u8>> {
-        let p = &self.passes[index];
+        let p = &self.changes[index % self.changes.len()];
+        let batch = index / self.changes.len();
         let mut bytes = Vec::with_capacity(
             self.prefix.len()
                 + PASS_HEADER_BYTES
@@ -420,9 +528,9 @@ impl Plan {
                 + p.suffix.len(),
         );
         bytes.extend_from_slice(self.prefix.as_bytes());
-        bytes.extend_from_slice(pass_header(index, self.passes.len()).as_bytes());
-        bytes.extend_from_slice(batch_header(p.batch, self.datasets.count()).as_bytes());
-        self.datasets.append(p.batch, &mut bytes)?;
+        bytes.extend_from_slice(pass_header(index, self.count).as_bytes());
+        bytes.extend_from_slice(batch_header(batch, self.datasets.count()).as_bytes());
+        self.datasets.append(batch, &mut bytes)?;
         bytes.extend_from_slice(p.context.as_bytes());
         read_range(&mut self.spool, p.range.clone(), &mut bytes)?;
         read_range(&mut self.spool, p.suffix.clone(), &mut bytes)?;
@@ -431,7 +539,13 @@ impl Plan {
 
     pub fn render(&mut self, index: usize) -> io::Result<String> {
         let bytes = self.prompt_bytes(index)?;
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.passes[index].digest {
+        let mut expected = [0; 32];
+        let offset = (index as u64)
+            .checked_mul(32)
+            .ok_or_else(|| io::Error::other("prompt digest offset overflow"))?;
+        self.digests.seek(SeekFrom::Start(offset))?;
+        self.digests.read_exact(&mut expected)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != expected {
             return Err(io::Error::other("frozen review prompt changed"));
         }
         String::from_utf8(bytes).map_err(io::Error::other)
@@ -468,12 +582,22 @@ mod tests {
         let mut file = FileSpan::new("patch.js", 0);
         file.section(0, "staged diff", true);
         let c = candidate(text.clone(), file);
-        let mut plan = Plan::build(&c, "scope\n".into(), 230, 32, Default::default()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut plan = Plan::build(
+            &c,
+            "scope\n".into(),
+            230,
+            32,
+            Default::default(),
+            temp.path(),
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
         let mut delivered = String::new();
-        for i in 0..plan.passes.len() {
+        for i in 0..plan.len() {
             let prompt = plan.render(i).unwrap();
             assert!(prompt.len() <= 230);
-            let p = &plan.passes[i];
+            let p = &plan.changes[i];
             if i > 0 {
                 assert!(p.context.contains("new line 9"));
             }
@@ -483,6 +607,72 @@ mod tests {
         plan.spool.rewind().unwrap();
         plan.spool.write_all(b"!").unwrap();
         assert!(plan.render(0).is_err());
+    }
+
+    #[test]
+    fn real_dataset_shares_leave_room_for_five_digit_batch_headers() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let repo = crate::commit::Repository::open(root.path()).unwrap();
+        let path = "facts.txt";
+        let data_bytes = 8_750_000;
+        std::fs::write(repo.root.join(path), vec![b'd'; data_bytes]).unwrap();
+        let change = "x".repeat(128);
+        let candidate = candidate(change.clone(), FileSpan::new("change.txt", 0));
+        let budget = PASS_HEADER_BYTES + batch_header(0, 2).len() + 1024;
+        let data = crate::evidence::Evidence::capture(&repo, &[], &[path.into()], budget).unwrap();
+        let mut plan = Plan::with_evidence(
+            &candidate,
+            &repo,
+            &data,
+            String::new(),
+            budget,
+            10_500,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
+        assert!((10_000..=10_500).contains(&plan.len()));
+        let mut delivered = 0;
+        for index in 0..plan.len() {
+            let prompt = plan.render(index).unwrap();
+            assert!(prompt.len() <= budget && prompt.ends_with(&change));
+            let (_, body) = prompt.split_once("]\n").unwrap();
+            delivered += body.bytes().take_while(|&b| b == b'd').count();
+        }
+        assert_eq!(delivered, data_bytes);
+    }
+
+    #[test]
+    fn five_digit_pass_headers_repartition_and_spill_the_complete_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = 20_000;
+        let unit = "x".repeat(100);
+        let mut c = candidate(unit.repeat(files), FileSpan::new("0.txt", 0));
+        c.files
+            .extend((1..files).map(|n| FileSpan::new(&format!("{n}.txt"), n * unit.len())));
+        // Two files fit with four-digit framing. The fifth digit makes the
+        // planner regroup them before the first pass is delivered.
+        let budget = PASS_HEADER_BYTES + 2 * unit.len();
+        let build = |limit| {
+            Plan::build(
+                &c,
+                String::new(),
+                budget,
+                limit,
+                Default::default(),
+                temp.path(),
+                &AtomicUsize::new(0),
+            )
+        };
+        assert!(build(files - 1).is_err());
+        let mut plan = build(files).unwrap();
+        assert_eq!(plan.len(), files);
+        assert!(plan.digests.is_rolled());
+        for n in 0..files {
+            let prompt = plan.render(n).unwrap();
+            assert!(prompt.len() <= budget);
+            assert_eq!(prompt, format!("{}{unit}", pass_header(n, files)));
+        }
     }
 
     #[test]
@@ -513,33 +703,38 @@ mod tests {
             c.evidence.append("other file").unwrap();
             c
         };
+        let temp = tempfile::tempdir().unwrap();
         let mut p = Plan::build(
             &make(),
             "scope\n".into(),
             300,
-            PASS_LIMIT,
+            usize::MAX,
             Default::default(),
+            temp.path(),
+            &AtomicUsize::new(0),
         )
         .unwrap();
         let mut joined = String::new();
-        for i in 0..p.passes.len() - 1 {
+        for i in 0..p.len() - 1 {
             let message = p.render(i).unwrap();
             assert!(message.ends_with(context) && message.len() <= 300);
-            assert!(p.passes[i].records.contains("example"));
+            assert!(p.records(i).contains("example"));
             let content = message.strip_suffix(context).unwrap();
-            joined.push_str(&content[content.len() - p.passes[i].range.len()..]);
+            joined.push_str(&content[content.len() - p.changes[i].range.len()..]);
         }
         assert_eq!(joined, change);
-        let i = p.passes.len() - 1;
-        assert!(p.passes[i].records.is_empty());
+        let i = p.len() - 1;
+        assert!(p.records(i).is_empty());
         assert!(!p.render(i).unwrap().contains(context));
         assert!(
             Plan::build(
                 &make(),
                 "scope\n".into(),
                 100,
-                PASS_LIMIT,
-                Default::default()
+                usize::MAX,
+                Default::default(),
+                temp.path(),
+                &AtomicUsize::new(0),
             )
             .is_err()
         );

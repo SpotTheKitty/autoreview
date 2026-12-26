@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Honor the operator’s review pass budget without imposing a 4,096-pass ceiling. Large reviews account for the complete numbered headers and share change metadata across evidence batches.
+
 * Accept caller-selected review prompt budgets above 4 MiB. OpenClaw guest exchanges still check the size of each encoded request before publishing any pass.
 
 * Honor `AUTOREVIEW_STREAM_ENGINE_OUTPUT=1` for reviewer progress. Pi now streams its printed response and diagnostics with credential redaction and terminal escaping. The final report and status still use the validated result.

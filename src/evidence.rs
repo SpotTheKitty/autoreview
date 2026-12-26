@@ -5,6 +5,7 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::ops::Range;
 use std::path::{Component, Path};
+use std::sync::atomic::AtomicUsize;
 use std::time::SystemTime;
 
 #[derive(PartialEq, Eq)]
@@ -501,7 +502,13 @@ impl Evidence {
         Ok(text)
     }
 
-    pub fn datasets(&self, repo: &Repository, target: usize, limit: usize) -> io::Result<Batches> {
+    pub fn datasets(
+        &self,
+        repo: &Repository,
+        target: usize,
+        limit: usize,
+        signal: &AtomicUsize,
+    ) -> io::Result<Batches> {
         let records: Vec<_> = self.files.iter().filter(|f| !f.prompt).collect();
         if records.is_empty() {
             return Ok(Batches::default());
@@ -513,6 +520,7 @@ impl Evidence {
         for f in records {
             let mut from = f.range.start;
             loop {
+                crate::plan::check_interrupt(signal)?;
                 let header = f.heading(from - f.range.start);
                 let left = f.range.end - from;
                 let used = rendered.len() - batch_start;
@@ -657,7 +665,9 @@ mod tests {
             files.prompt(&["one".into(), "two".into()], 3000).unwrap(),
             format!("one\n\ntwo\n\n# Prompt file: {name}\n{data}")
         );
-        let mut batches = files.datasets(&repo, 240, 128).unwrap();
+        let mut batches = files
+            .datasets(&repo, 240, 128, &AtomicUsize::new(0))
+            .unwrap();
         assert!(batches.count() > 1);
         let mut recovered = String::new();
         for i in 0..batches.count() {
@@ -676,7 +686,7 @@ mod tests {
             );
         }
         assert_eq!(recovered, data);
-        assert!(files.datasets(&repo, 240, 1).is_err());
+        assert!(files.datasets(&repo, 240, 1, &AtomicUsize::new(0)).is_err());
         files.verify(&repo).unwrap();
     }
 
@@ -731,11 +741,25 @@ mod tests {
             files: spans,
             mixed: Default::default(),
         };
-        let batches = || evidence.datasets(&repo, 150, 32).unwrap();
+        let batches = || {
+            evidence
+                .datasets(&repo, 150, 32, &AtomicUsize::new(0))
+                .unwrap()
+        };
         let count = batches().count();
         assert!(count > 1);
-        let mut plan = Plan::build(&candidate, "scope\n".into(), 480, 32, batches()).unwrap();
-        assert_eq!(plan.passes.len(), count * 2);
+        let temp = crate::spool::temp_root(&repo.root).unwrap();
+        let mut plan = Plan::build(
+            &candidate,
+            "scope\n".into(),
+            480,
+            32,
+            batches(),
+            &temp,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
+        assert_eq!(plan.len(), count * 2);
         for i in 0..count {
             let a = plan.render(2 * i).unwrap();
             let z = plan.render(2 * i + 1).unwrap();
@@ -756,14 +780,33 @@ mod tests {
             assert_eq!(dataset(&a), dataset(&z));
             assert!(a.ends_with(&"a".repeat(90)) && z.ends_with(&"z".repeat(90)));
         }
-        assert!(Plan::build(&candidate, "scope\n".into(), 480, count * 2 - 1, batches()).is_err());
+        assert!(
+            Plan::build(
+                &candidate,
+                "scope\n".into(),
+                480,
+                count * 2 - 1,
+                batches(),
+                &temp,
+                &AtomicUsize::new(0)
+            )
+            .is_err()
+        );
         // An intact dataset can consume nearly all of the budget if the
         // change is small. A fixed fractional split would reject this review.
         fs::write(repo.root.join("facts.csv"), "z".repeat(487000)).unwrap();
         let near = Evidence::capture(&repo, &[], &["facts.csv".into()], 512000).unwrap();
-        let mut single =
-            Plan::with_evidence(&candidate, &repo, &near, "scope\n".into(), 512000, 1).unwrap();
-        assert_eq!(single.passes.len(), 1);
+        let mut single = Plan::with_evidence(
+            &candidate,
+            &repo,
+            &near,
+            "scope\n".into(),
+            512000,
+            1,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
+        assert_eq!(single.len(), 1);
         assert!(single.render(0).unwrap().contains("# Dataset: facts.csv"));
     }
 
@@ -799,9 +842,17 @@ mod tests {
             files: vec![FileSpan::new("one.js", 0), FileSpan::new("two.js", 38000)],
             mixed: Default::default(),
         };
-        let mut plan =
-            Plan::with_evidence(&candidate, &repo, &evidence, prefix, 100000, 6).unwrap();
-        assert_eq!(plan.passes.len(), 6);
+        let mut plan = Plan::with_evidence(
+            &candidate,
+            &repo,
+            &evidence,
+            prefix,
+            100000,
+            6,
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 6);
         let mut rows = 0;
         for i in (0..6).step_by(2) {
             let prompt = plan.render(i).unwrap();
