@@ -1,14 +1,36 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import {copyFileSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {assemble,verify} from "./manifest.mjs";
+import {assemble,targets,verify} from "./manifest.mjs";
 
 const [qualified,source,revision,version,lock]=process.argv.slice(2);
 const m=verify(source,revision,version);
 assert.ok(m.targets.every(t=>t.skill["SKILL.md"] && t.skill["scripts/autoreview.ps1"]));
 const root=mkdtempSync(join(tmpdir(),"autoreview-manifest-"));
 try {
+  // A valid receipt for a different crate must not qualify that host for the
+  // canonical crate, even when both packages claim the same source revision.
+  const drift=join(root,"qualified");
+  mkdirSync(drift);
+  for(const [runner] of targets.slice(0,2)) {
+    const from=join(qualified,"packages-"+runner), to=join(drift,"packages-"+runner);
+    mkdirSync(to);
+    for(const file of readdirSync(from)) {
+      try {linkSync(join(from,file),join(to,file));} catch {copyFileSync(join(from,file),join(to,file));}
+    }
+  }
+  const changed=join(drift,"packages-"+targets[1][0]);
+  const receiptFile=join(changed,"qualification.json");
+  const receipt=JSON.parse(readFileSync(receiptFile));
+  const crateFile=join(changed,receipt.crate.filename);
+  const crateBytes=Buffer.concat([readFileSync(crateFile),Buffer.from("different packaged source")]);
+  rmSync(crateFile); rmSync(receiptFile);
+  writeFileSync(crateFile,crateBytes);
+  receipt.crate.sha256=createHash("sha256").update(crateBytes).digest("hex");
+  writeFileSync(receiptFile,JSON.stringify(receipt));
+  assert.throws(()=>assemble(drift,join(root,"wrong-crate"),revision,version,lock),/same canonical source crate/);
   const wrong=join(root,"release");
   mkdirSync(wrong);
   for(const file of readdirSync(source)) {
@@ -38,5 +60,5 @@ try {
   assert.throws(()=>verify(wrong,revision,version));
   assert.throws(()=>assemble(qualified,join(root,"wrong-lock"),revision,version,"0".repeat(64)));
   assert.ok(readFileSync(join(source,"autoreview.rb"),"utf8").includes("on_linux do"));
-  console.log("six-target manifest, altered artifacts, identity and selection checks passed");
+  console.log("six-target manifest, canonical crate, altered artifacts, identity and selection checks passed");
 } finally {rmSync(root,{recursive:true,force:true});}

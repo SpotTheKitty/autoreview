@@ -149,6 +149,7 @@ export function assemble(input,output,revision,version,lockSha) {
   assert.match(lockSha,/^[a-f0-9]{64}$/);
   const plan=[], records=[];
   let crate,wrapper;
+  let canonicalCrate;
   for(const [runner,platform,target,floor,abi] of targets) {
     const dir=join(input,"packages-"+runner);
     const r=JSON.parse(readFileSync(join(dir,"qualification.json")));
@@ -162,6 +163,8 @@ export function assemble(input,output,revision,version,lockSha) {
       [r.crate,"openclaw-autoreview-"+version+".crate"],
     ];
     for(const [d,name] of paths) validateDescriptor(dir,d,name);
+    if(canonicalCrate) assert.deepEqual(r.crate,canonicalCrate,"all targets must qualify the same canonical source crate");
+    else canonicalCrate=r.crate;
     assert.deepEqual([r.skill.schema_version,r.skill.entrypoint,r.skill.build.version,r.skill.build.target,r.skill.build.source_revision,
       r.skill.build.executable_sha256,r.skill.files[r.skill.entrypoint]],
       [1,"scripts/"+exeName,version,target,revision,r.executable.sha256,r.executable.sha256]);

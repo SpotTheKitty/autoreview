@@ -135,9 +135,9 @@ try {
     assert.equal(process.env.CARGO_BUILD_BUILD_DIR, intermediate);
     // Force Cargo to compile the archive's own crate and build script. Only
     // locked dependencies can be reused from earlier builds on this runner.
-    exec("cargo", ["clean", "--release", "-p", "openclaw-autoreview", "--target-dir", installTarget], join(work,crate));
+    exec("cargo", ["+stable", "clean", "--release", "-p", "openclaw-autoreview", "--target-dir", installTarget], join(work,crate));
   }
-  exec("cargo", ["install", "--offline", "--locked", "--path", join(work, crate), "--root", installed, "--target-dir", installTarget], work);
+  exec("cargo", ["+stable", "install", "--offline", "--locked", "--profile", "release", "--path", join(work, crate), "--root", installed, "--target-dir", installTarget], work);
   assert.equal(sha(native),info.executable_sha256,"packaged Cargo install changed the qualification input");
   const installedExe = join(installed, "bin", exe);
   const installedInfo = JSON.parse(exec(installedExe, ["--build-info"], installed));
@@ -157,8 +157,8 @@ try {
   }
   const captureArgs = ["capture", "--commit", commit, "--path", "LICENSE"];
   assert.deepEqual(JSON.parse(exec(installedExe, captureArgs, root)), JSON.parse(exec(native, captureArgs, root)));
-  // A separate package on each runner can carry toolchain-specific Cargo metadata.
-  // Only the designated release builder may promote a crate or the common npm wrapper.
+  // Every runner consumes the same source crate. The designated release builder
+  // supplies that verified crate and the common npm wrapper to the manifest.
   const artifacts = [archive, platformTar, wrapperTar, join(destination, crateName)];
   copyFileSync(native, join(destination, exe));
   artifacts.push(join(destination, exe));

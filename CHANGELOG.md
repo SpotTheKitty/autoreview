@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Qualify one canonical source crate on all six platforms and verify exact-version public Cargo installs with isolated configuration and installed reviewer checks before stable promotion.
+
 * Preserve the interrupted review status and previous report when pressing Ctrl+C or Ctrl+Break through the npm launcher on Windows.
 
 * Honor the operator’s review pass budget without imposing a 4,096-pass ceiling. Large reviews account for the complete numbered headers and share change metadata across evidence batches.

@@ -314,11 +314,15 @@ jobs:
           mkdir -p target
           mv "$candidate" target/signed-candidate
           node scripts/release/promote.mjs cargo target/signed-candidate "$REVISION" "$VERSION"
-          install_root=$(mktemp -d)
-          trap 'rm -r -- "$install_root"' EXIT
-          cargo install --locked --version "=$VERSION" openclaw-autoreview --root "$install_root"
-          "$install_root/bin/autoreview" --build-info | jq -e --arg sha "$REVISION" '.source_revision==$sha'
-          "$install_root/bin/autoreview" skill export --dir "$install_root/skill"
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update
+      # Keep the early registry-install stop before npm publication, without
+      # exposing the publishing step's token to the consumer build.
+      - name: Verify the public Cargo install before publishing npm
+        env:
+          REVISION: ${{ needs.sign.outputs.revision }}
+          VERSION: ${{ needs.sign.outputs.version }}
+        run: node scripts/release/install-cargo.mjs target/signed-candidate/release-manifest.json "$REVISION" "$VERSION"
 
   npm:
     needs: [sign, cargo]
@@ -379,6 +383,8 @@ jobs:
         with:
           node-version: 26.15.1
           package-manager-cache: false
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.7
@@ -406,8 +412,11 @@ jobs:
           npm exec --offline --package="@openclaw/autoreview@$VERSION" -- autoreview --build-info > npm-build.json
           "./unpacked/$exe" --build-info > archive-build.json
           node -e 'const a=require("node:assert/strict");a.deepEqual(require("./npm-build.json"),require("./archive-build.json"));a.equal(require("./npm-build.json").source_revision,process.argv[1])' "$REVISION"
-      - name: Review and interrupt the published npm launcher
+      - name: Review the public Cargo install and interrupt the published npm launcher
         shell: bash
+        env:
+          VERSION: ${{ needs.sign.outputs.version }}
+          REVISION: ${{ needs.sign.outputs.revision }}
         run: |
           set -euo pipefail
           source_dir="$PWD/qualification-source"
@@ -436,6 +445,8 @@ jobs:
           [[ ${#bins[@]} == 1 && -x "${bins[0]}" ]]
           codex_bin=${bins[0]}
           source "$source_dir/scripts/prepare-ci-codex.sh"
+          node "$source_dir/scripts/release/install-cargo.mjs" release-manifest.json "$REVISION" "$VERSION" \
+            "$codex_bin" "$(command -v git)"
           node "$source_dir/scripts/check-native-review.mjs" --installed-smoke \
             node_modules/@openclaw/autoreview/autoreview.cjs "$codex_bin" "$(command -v git)"
 
