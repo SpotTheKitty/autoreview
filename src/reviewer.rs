@@ -916,7 +916,7 @@ impl<'a> Runner<'a> {
         if let Some(key) = key {
             cmd.env("CODEX_API_KEY", key);
         }
-        cmd.args(["--ask-for-approval", "never", "--model", model]);
+        cmd.args(["--model", model]);
         for value in self
             .settings
             .codex_config
@@ -934,6 +934,9 @@ impl<'a> Runner<'a> {
             ),
         ]);
         self.isolation(&mut cmd);
+        // Exec inherits root config overrides, but the interactive CLI owns
+        // --ask-for-approval. Refuse escalation in the actual review thread.
+        cmd.args(["-c", r#"approval_policy="never""#]);
         if let Some(login) = &self.codex_login {
             login.configure_exec(&mut cmd);
         } else {

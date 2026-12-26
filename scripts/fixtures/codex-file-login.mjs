@@ -67,12 +67,14 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     save({ OPENAI_API_KEY: "fixture-file" });
     writeFileSync(config, 'cli_auth_credentials_store="file"\nforced_login_method="api"\n');
     delete env.CODEX_API_KEY;
+    const beforeFile = requests();
     let result = await review("login-file");
     assert.equal(result.code, 0, result.diagnostic);
-    const previous = readFileSync(jsonPath);
+    assert.equal(requests() - beforeFile, process.platform === "win32" ? 1 : 2);
     env.CODEX_API_KEY = "fixture";
     result = await review("login-both");
     assert.equal(result.code, 0, result.diagnostic);
+    const previous = readFileSync(jsonPath);
     writeFileSync(
       config,
       'cli_auth_credentials_store="file"\nforced_chatgpt_workspace_id=["fixture-workspace"]\n',

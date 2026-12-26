@@ -104,6 +104,16 @@ const server=createServer(async(req,res)=>{
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
+    // A noninteractive POSIX review must be able to run an ordinary read in
+    // its private shell. The tool result is the next request's evidence.
+    const shellProbe = kind === "login-file" && process.platform !== "win32";
+    const shellResult = shellProbe && request.input.find(item =>
+      item.type === "function_call_output" && item.call_id === "private_home");
+    if (shellResult) {
+      assert.match(shellResult.output, /exited with code 0/i);
+      const runtime = readFileSync(join(root, "runtime"), "utf8");
+      assert.ok(shellResult.output.split(/\r?\n/).includes(join(runtime, "home")));
+    }
     if (kind==="stream") {
       for(let i=0; i<200 && !streamTurnSeen; i++) await delay(25);
       assert.ok(streamTurnSeen, "turn progress must reach the operator before the provider replies");
@@ -132,7 +142,7 @@ const server=createServer(async(req,res)=>{
     }
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
     const checksDiscount=kind!=="calibration-benign" && !emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
-    if (checksDiscount) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
+    if (checksDiscount && !shellResult) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
     if (checksDiscount && kind!=="clean" && !kind.startsWith("login-")) {
       assert.ok(input.includes("return total > 100;"), "review prompt omitted new source for "+kind);
       delivered++;
@@ -221,7 +231,10 @@ const server=createServer(async(req,res)=>{
       report = kind === "multi-cross" ? {...bad, findings:[firstClaim]} :
         kind === "multi-incomplete" ? {...good, review_completion:"incomplete"} : good;
     }
-    const msg={type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
+    const msg=shellProbe && !shellResult ? {
+      type: "function_call", id: "fc_home", name: "exec_command", call_id: "private_home",
+      arguments: JSON.stringify({cmd: 'printf "%s\\n" "$HOME"', login: false, yield_time_ms: 30000}),
+    } : {type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
     const response={id:"resp_review",status:"completed"};
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     for(const event of [{type:"response.created",response},{type:"response.output_item.done",item:msg},
