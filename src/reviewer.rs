@@ -511,14 +511,21 @@ impl<'a> Runner<'a> {
         true
     }
 
-    pub fn select_logged_out_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
+    pub fn select_logged_out_route(
+        &mut self,
+        repo: &Repository,
+        signal: &AtomicUsize,
+    ) -> Result<(), Failure> {
         if self.pending_codex_provider.is_none() {
             return Ok(());
         }
         let mut cmd = self.command();
         self.isolation(&mut cmd);
         if let Some(login) = &self.codex_login {
-            login.configure_exec(&mut cmd);
+            login
+                .verify_login_status(repo)
+                .map_err(|_| Failure::new("configuration_changed"))?;
+            login.configure_exec(&mut cmd, &self.runtime.path().join("home"));
         }
         cmd.args(["login", "status"]);
         let mut missing = false;
@@ -938,7 +945,7 @@ impl<'a> Runner<'a> {
         // --ask-for-approval. Refuse escalation in the actual review thread.
         cmd.args(["-c", r#"approval_policy="never""#]);
         if let Some(login) = &self.codex_login {
-            login.configure_exec(&mut cmd);
+            login.configure_exec(&mut cmd, &r.join("home"));
         } else {
             if self.codex_provider.is_some() {
                 // A route switch must never inherit the subscription auth.json

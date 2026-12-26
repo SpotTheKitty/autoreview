@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { qualifyKeychainHome } from "./codex-keychain-home.mjs";
 
 // All identities and endpoints belong to this loopback fixture. The installed
 // CLI still owns policy lookup, refresh locking and credential replacement.
@@ -160,6 +161,9 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     assert.deepEqual(saved, readFileSync(auth));
     assert.equal(state.policy, beforePolicy);
     env.CODEX_API_KEY = "fixture";
+    if (process.platform === "darwin") {
+      await qualifyKeychainHome({ home, repo, env, review, requests });
+    }
     namespaceConfig("unknown");
     const beforeInvalid = requests();
     assert.notEqual((await review("login-refused")).code, 0);

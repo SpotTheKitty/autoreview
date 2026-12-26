@@ -1,4 +1,5 @@
 import { withHostedKeychain } from "./fixtures/macos-keychain.mjs";
+import { keychainConfig, privateShellItem, plantKeychainCanaries, qualifyKeychainHome } from "./fixtures/codex-keychain-home.mjs";
 import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
@@ -34,6 +35,7 @@ const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
 const keyringOnly=input[0]==="--keyring-smoke";
+const keychainHomeOnly=input[0]==="--keychain-home-smoke";
 const replayOnly=input[0]==="--replay-smoke";
 const coreOnly=input[0]==="--core-suite";
 const captureOnly=input[0]==="--capture-suite";
@@ -54,7 +56,7 @@ const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || keyringOnly || replayOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || keyringOnly || keychainHomeOnly || replayOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -104,16 +106,10 @@ const server=createServer(async(req,res)=>{
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
-    // A noninteractive POSIX review must be able to run an ordinary read in
-    // its private shell. The tool result is the next request's evidence.
-    const shellProbe = kind === "login-file" && process.platform !== "win32";
-    const shellResult = shellProbe && request.input.find(item =>
-      item.type === "function_call_output" && item.call_id === "private_home");
-    if (shellResult) {
-      assert.match(shellResult.output, /exited with code 0/i);
-      const runtime = readFileSync(join(root, "runtime"), "utf8");
-      assert.ok(shellResult.output.split(/\r?\n/).includes(join(runtime, "home")));
-    }
+    const checkKeychain = process.platform === "darwin" &&
+      (kind.startsWith("login-mac-") || kind.startsWith("os-keyring-"));
+    const checkShell = checkKeychain || (kind === "login-file" && process.platform !== "win32");
+    const shellItem = checkShell ? privateShellItem(request, root, checkKeychain) : null;
     if (kind==="stream") {
       for(let i=0; i<200 && !streamTurnSeen; i++) await delay(25);
       assert.ok(streamTurnSeen, "turn progress must reach the operator before the provider replies");
@@ -142,8 +138,8 @@ const server=createServer(async(req,res)=>{
     }
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
     const checksDiscount=kind!=="calibration-benign" && !emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
-    if (checksDiscount && !shellResult) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
-    if (checksDiscount && kind!=="clean" && !kind.startsWith("login-")) {
+    if (checksDiscount && (!checkShell || shellItem)) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
+    if (checksDiscount && (!checkShell || shellItem) && kind!=="clean" && !kind.startsWith("login-")) {
       assert.ok(input.includes("return total > 100;"), "review prompt omitted new source for "+kind);
       delivered++;
     }
@@ -231,10 +227,7 @@ const server=createServer(async(req,res)=>{
       report = kind === "multi-cross" ? {...bad, findings:[firstClaim]} :
         kind === "multi-incomplete" ? {...good, review_completion:"incomplete"} : good;
     }
-    const msg=shellProbe && !shellResult ? {
-      type: "function_call", id: "fc_home", name: "exec_command", call_id: "private_home",
-      arguments: JSON.stringify({cmd: 'printf "%s\\n" "$HOME"', login: false, yield_time_ms: 30000}),
-    } : {type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
+    const msg=shellItem || {type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
     const response={id:"resp_review",status:"completed"};
     res.writeHead(200,{"Content-Type":"text/event-stream"});
     for(const event of [{type:"response.created",response},{type:"response.output_item.done",item:msg},
@@ -242,7 +235,7 @@ const server=createServer(async(req,res)=>{
       res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
     }
     res.end();
-  }catch(e){fixtureError=e;res.writeHead(500).end();}
+  }catch(e){fixtureError ??= e; res.writeHead(e instanceof assert.AssertionError ? 400 : 500).end();}
 });
 
 try {
@@ -433,6 +426,9 @@ try {
     await qualifyReplay({root,repo,native,env,shim,behavior,commit:runGit("rev-parse","HEAD").toString().trim(),observations:replayObservations});
   } else if (captureOnly) {
     await checkCapture();
+  } else if (keychainHomeOnly) {
+    assert.equal(process.platform, "darwin");
+    await qualifyKeychainHome({ home, repo, env, review, requests: () => requests });
   } else if (keyringOnly) {
     const external = join(home, ".codex");
     mkdirSync(external, { mode: 0o700 });
@@ -454,14 +450,20 @@ try {
           cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
         });
         writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
+        if (process.platform === "darwin") plantKeychainCanaries(home, external);
         for (const store of ["keyring","auto"]) {
-          writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
+          writeFileSync(config, process.platform === "darwin" ? keychainConfig(store) : `cli_auth_credentials_store="${store}"\n`);
           assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
           const before = requests;
           const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
           assert.equal(result.code, 0, result.diagnostic);
           assert.equal(result.status.status, "findings");
-          assert.equal(requests, before + 1);
+          assert.equal(requests, before + (process.platform === "darwin" ? 2 : 1));
+          if (process.platform === "darwin") {
+            const proof = readFileSync(ready, "utf8");
+            assert.equal(proof, "status+private-shell-home+model-private-home");
+            console.log(store + " saved login: " + proof);
+          }
           assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
         }
       } catch (error) {

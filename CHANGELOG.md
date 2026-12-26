@@ -44,6 +44,8 @@
 
 * Codex can reuse the operator’s configured provider after confirmed logout or a qualifying subscription failure. A retry rechecks the source and preserves usage from both attempts. `--codex-no-fallback` disables the switch.
 
+* On macOS, Codex keyring and auto reviews use the caller’s Keychain home even when `CODEX_HOME` points elsewhere. Model shell commands keep the private review home.
+
 * On POSIX, `--codex-route API_HOSTNAME` can select a unique configured endpoint with private bearer or command authentication. The host must match exactly and the configuration must be under trusted ownership.
 
 * Codex reviews can select a configured Responses provider with command authentication and a frozen model catalogue. The provider’s SSE idle interval and the absolute review timeout are enforced independently. Codex credential-store selection preserves the namespace of external keyring, auto and ephemeral logins. On Linux, keyring and auto reviews can reuse the operator’s unlocked Secret Service session.

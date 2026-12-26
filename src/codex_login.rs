@@ -11,6 +11,43 @@ pub struct Login {
     policy: Policy,
     #[cfg(target_os = "linux")]
     keyring_env: Vec<(&'static str, std::ffi::OsString)>,
+    #[cfg(target_os = "macos")]
+    keychain_home: Option<KeychainHome>,
+}
+
+// Security.framework looks up the user's keychain domain under HOME,
+// independently of the CODEX_HOME namespace used for the stored entry.
+#[cfg(target_os = "macos")]
+#[derive(PartialEq, Eq)]
+struct KeychainHome {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl KeychainHome {
+    fn bind(repo: &Repository, path: Option<&Path>) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let invalid = || io::Error::other("Codex keychain requires an external HOME directory");
+        let path = path.ok_or_else(invalid)?;
+        repo.require_external(path).map_err(|_| invalid())?;
+        let path =
+            crate::codex_provider::check_ancestry(repo, path, |_| Ok(())).map_err(|_| invalid())?;
+        let metadata = path.metadata().map_err(|_| invalid())?;
+        if !metadata.is_dir() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    fn from_environment(repo: &Repository) -> io::Result<Self> {
+        Self::bind(repo, std::env::var_os("HOME").as_deref().map(Path::new))
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -164,12 +201,18 @@ impl Login {
             linked: false,
             #[cfg(target_os = "linux")]
             keyring_env: Vec::new(),
+            #[cfg(target_os = "macos")]
+            keychain_home: None,
         };
         let original = source.join("auth.json");
         repo.require_external(&original)?;
         // Codex owns keyring lookup, auto's file fallback and the ephemeral
         // store. Only file mode reads and links auth.json into our private home.
         if login.policy.store != "file" {
+            #[cfg(target_os = "macos")]
+            if matches!(login.policy.store, "keyring" | "auto") {
+                login.keychain_home = Some(KeychainHome::from_environment(repo)?);
+            }
             #[cfg(target_os = "linux")]
             if matches!(login.policy.store, "keyring" | "auto") {
                 login.keyring_env = keyring_environment(repo);
@@ -213,7 +256,15 @@ impl Login {
         self.linked || self.policy.store != "file"
     }
 
-    pub fn configure_exec(&self, cmd: &mut Command) {
+    pub fn verify_login_status(&self, _repo: &Repository) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.keychain_home.is_some() {
+            return self.verify(_repo);
+        }
+        Ok(())
+    }
+
+    pub fn configure_exec(&self, cmd: &mut Command, _private_shell_home: &Path) {
         if self.policy.store != "file" {
             // The keyring key derives from canonical CODEX_HOME. All capability
             // probes and the workspace, state and logs retain their private roots.
@@ -221,6 +272,18 @@ impl Login {
         }
         #[cfg(target_os = "linux")]
         cmd.envs(self.keyring_env.iter().map(|(name, value)| (*name, value)));
+        #[cfg(target_os = "macos")]
+        if let Some(home) = &self.keychain_home {
+            // Only the credentialed CLI gets the operator's keychain context.
+            // Codex applies this override after its core shell env inherits HOME.
+            cmd.env("HOME", &home.path).args([
+                "-c",
+                &format!(
+                    "shell_environment_policy.set={{HOME={}}}",
+                    serde_json::to_string(&_private_shell_home.to_string_lossy()).unwrap()
+                ),
+            ]);
+        }
         cmd.args([
             "-c",
             &format!("cli_auth_credentials_store=\"{}\"", self.policy.store),
@@ -231,6 +294,14 @@ impl Login {
     }
 
     pub fn verify(&self, repo: &Repository) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.keychain_home.is_some()
+            && self.keychain_home.as_ref() != Some(&KeychainHome::from_environment(repo)?)
+        {
+            return Err(io::Error::other(
+                "Codex keychain HOME changed during review",
+            ));
+        }
         #[cfg(target_os = "linux")]
         if matches!(self.policy.store, "keyring" | "auto")
             && keyring_environment(repo) != self.keyring_env
@@ -271,6 +342,51 @@ impl Login {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_home_tracks_the_external_directory_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let home = parent.join("home");
+        let repo_dir = home.join("project");
+        fs::create_dir(&home).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "--template="])
+                .arg(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = Repository::open(&repo_dir).unwrap();
+        let alias = parent.join("selected-home");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let bound = KeychainHome::bind(&repo, Some(&alias)).unwrap();
+        assert_eq!(bound.path, home);
+        let file = parent.join("file");
+        fs::write(&file, "").unwrap();
+        let missing = parent.join("missing");
+        for path in [
+            None,
+            Some(Path::new("")),
+            Some(Path::new("relative")),
+            Some(&file),
+            Some(&missing),
+            Some(&repo_dir),
+            Some(&repo_dir.join(".git")),
+        ] {
+            assert!(KeychainHome::bind(&repo, path).is_err());
+        }
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&repo_dir, &alias).unwrap();
+        assert!(KeychainHome::bind(&repo, Some(&alias)).is_err());
+        // A new directory at precisely the same canonical spelling selects a
+        // different preference domain even without changing the environment.
+        fs::rename(&home, parent.join("retained-home")).unwrap();
+        fs::create_dir(&home).unwrap();
+        assert!(bound != KeychainHome::bind(&repo, Some(&home)).unwrap());
+    }
 
     #[test]
     fn same_policy_cannot_redirect_keyring_namespace() {

@@ -141,6 +141,82 @@ fn main() {
         return;
     }
     let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
+    #[cfg(target_os = "macos")]
+    let mac_keychain = behavior.starts_with("login-mac-") || behavior.starts_with("os-keyring-");
+    #[cfg(target_os = "macos")]
+    if mac_keychain {
+        use std::path::{Path, PathBuf};
+        let root = Path::new(env!("TEST_BEHAVIOR")).parent().unwrap();
+        let operator = root.join("operator-home");
+        let active = PathBuf::from(env::var_os("HOME").unwrap());
+        let profile = PathBuf::from(env::var_os("CODEX_HOME").unwrap());
+        let private = PathBuf::from(env::var_os("USERPROFILE").unwrap());
+        let expected_profile = if behavior.starts_with("login-mac-") {
+            root.join("separate-codex-home")
+        } else {
+            operator.join(".codex")
+        };
+        assert_ne!(operator, private);
+        if args.iter().any(|a| a == "exec" || a == "status") {
+            assert_eq!(active, operator);
+            assert_eq!(profile, expected_profile);
+            let flag = format!("shell_environment_policy.set={{HOME={:?}}}", private);
+            assert!(args.iter().any(|a| a == flag.as_str()));
+            let store = if behavior.contains("keyring-saved") || behavior == "login-mac-keyring" {
+                "keyring"
+            } else { "auto" };
+            let store_flag = format!("cli_auth_credentials_store=\"{store}\"");
+            assert!(args.iter().any(|a| a == store_flag.as_str()));
+            if args.iter().any(|a| a == "status") {
+                assert!(env::var_os("CODEX_API_KEY").is_none());
+                if behavior.starts_with("login-mac-") {
+                    // Personal-host proof stops before any native keychain lookup.
+                    fs::write(env!("TEST_READY"), "status").unwrap();
+                    return;
+                }
+                let status = Command::new(env!("TEST_CODEX")).args(&args).output().unwrap().status;
+                if status.success() { fs::write(env!("TEST_READY"), "status").unwrap(); }
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            assert!(args.iter().any(|a| a == "--ignore-user-config"));
+            // Codex's sandbox command uses the same create_env path as its
+            // shell tools. This fixture probe has no saved login or API key.
+            let runtime = private.parent().unwrap();
+            let mut sandbox = Command::new(env!("TEST_CODEX"));
+            sandbox.env("CODEX_HOME", runtime.join("config")).env_remove("CODEX_API_KEY")
+                .args(["sandbox", "--include-managed-config", "--permission-profile", "autoreview", "-C"])
+                .arg(runtime.join("workspace"));
+            for pair in args.windows(2) {
+                let value = pair[1].to_string_lossy();
+                if pair[0] == "-c" && (value.starts_with("permissions.autoreview.") ||
+                    value.starts_with("shell_environment_policy.") || value.starts_with("default_permissions=")) {
+                    sandbox.args(pair);
+                }
+            }
+            let output = sandbox.args(["-c", "cli_auth_credentials_store=\"ephemeral\"",
+                                       "--", "/usr/bin/printenv", "HOME"]).output().unwrap();
+            assert!(output.status.success(), "Codex private shell HOME probe returned {}", output.status);
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim_end(), private.to_str().unwrap());
+            assert_eq!(fs::read_to_string(env!("TEST_READY")).unwrap(), "status");
+            fs::write(env!("TEST_READY"), "status+private-shell-home").unwrap();
+            if behavior.starts_with("login-mac-") {
+                // Exercise genuine config, model and shell isolation with the
+                // synthetic API key, leaving real credential-store proof to CI.
+                let flag = args.iter_mut().find(|a| *a == store_flag.as_str()).unwrap();
+                *flag = "cli_auth_credentials_store=\"ephemeral\"".into();
+            }
+        } else {
+            assert_eq!(active, private);
+            assert_ne!(profile, expected_profile);
+            if behavior == "login-mac-rebound" {
+                let selected = root.join("selected-keychain-home");
+                assert_eq!(selected.canonicalize().unwrap(), operator);
+                fs::remove_file(&selected).unwrap();
+                std::os::unix::fs::symlink(root.join("repo"), selected).unwrap();
+                fs::write(env!("TEST_READY"), "rebound").unwrap();
+            }
+        }
+    }
     let vendor_command = || {
         let mut cmd = Command::new(env!("TEST_CODEX"));
         if behavior.starts_with("login-") {
@@ -197,9 +273,11 @@ fn main() {
         assert!(args.iter().any(|a| a == "--ignore-rules"));
         let schema = args.iter().position(|a| a == "--output-schema").unwrap();
         let runtime = Path::new(&args[schema + 1]).parent().unwrap();
-        for key in ["HOME", "USERPROFILE"] {
-            assert_eq!(std::path::PathBuf::from(env::var_os(key).unwrap()), runtime.join("home"));
-        }
+        let cli_home = if cfg!(target_os = "macos") && matches!(store, "keyring" | "auto") {
+            fixture_root.join("operator-home")
+        } else { runtime.join("home") };
+        assert_eq!(std::path::PathBuf::from(env::var_os("HOME").unwrap()), cli_home);
+        assert_eq!(std::path::PathBuf::from(env::var_os("USERPROFILE").unwrap()), runtime.join("home"));
         assert_eq!(env::current_dir().unwrap().canonicalize().unwrap(), runtime.join("workspace").canonicalize().unwrap());
         for (key, dir) in [("sqlite_home", "state"), ("log_dir", "log")] {
             let quoted = runtime.join(dir).to_string_lossy().replace('\\', "\\\\");
@@ -211,7 +289,7 @@ fn main() {
             std::process::exit(1);
         }
         assert_eq!(store, "ephemeral");
-    } else if behavior.starts_with("login-") {
+    } else if behavior.starts_with("login-") && !behavior.starts_with("login-mac-") {
         let private = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(fs::symlink_metadata(private.join("auth.json")).unwrap().file_type().is_symlink());
         assert!(!private.join("config.toml").exists());

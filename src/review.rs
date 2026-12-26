@@ -929,7 +929,7 @@ pub(crate) fn run_with_repository(
         return Ok(0);
     }
     if let Some(r) = runner.direct() {
-        if let Err(f) = r.select_logged_out_route(signal) {
+        if let Err(f) = r.select_logged_out_route(&repo, signal) {
             return status.failed(f, None);
         }
     }
