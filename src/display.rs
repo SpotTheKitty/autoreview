@@ -4,7 +4,104 @@ use regex::{Captures, Regex};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 use unicode_general_category::{GeneralCategory, get_general_category};
+
+// The supervised thread must never enter an unbounded write to an operator
+// pipe. Duplicate the handles so a blocked writer holds no Rust stdio locks.
+// There is at most one in-flight line. Deadline/interruption ends the CLI
+// even when the operator keeps an unread pipe open.
+pub(crate) struct StreamSink {
+    redactor: Redactor,
+    send: mpsc::SyncSender<(bool, String)>,
+    done: mpsc::Receiver<io::Result<()>>,
+}
+impl StreamSink {
+    pub(crate) fn new(redactor: Redactor) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (mut stdout, mut stderr) = {
+            use std::os::fd::AsFd;
+            (
+                std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?),
+                std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?),
+            )
+        };
+        #[cfg(windows)]
+        let (mut stdout, mut stderr) = {
+            use std::os::windows::io::AsHandle;
+            (
+                std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?),
+                std::fs::File::from(io::stderr().as_handle().try_clone_to_owned()?),
+            )
+        };
+        let (send, lines) = mpsc::sync_channel::<(bool, String)>(1);
+        let (completed, done) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("autoreview-display".into())
+            .spawn(move || {
+                while let Ok((diagnostic, text)) = lines.recv() {
+                    let output = if diagnostic { &mut stderr } else { &mut stdout };
+                    // File writes directly to the duplicated OS stream. Syncing
+                    // an ordinary output file is outside its display contract.
+                    let result = output
+                        .write_all(text.as_bytes())
+                        .and_then(|()| output.flush());
+                    if completed.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            redactor,
+            send,
+            done,
+        })
+    }
+    pub(crate) fn write(
+        &self,
+        stderr: bool,
+        text: String,
+        start: Instant,
+        timeout: Duration,
+        signal: &AtomicUsize,
+    ) -> io::Result<()> {
+        let mut value = Value::String(text);
+        self.redactor.redact_report(&mut value);
+        let text = escaped(value.as_str().unwrap(), usize::MAX, true);
+        self.send
+            .send((stderr, text))
+            .map_err(|_| io::Error::other("stream writer exited"))?;
+        loop {
+            if signal.load(Ordering::Acquire) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stream interrupted",
+                ));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stream deadline exceeded",
+                ));
+            }
+            match self
+                .done
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("stream writer exited"));
+                }
+            }
+        }
+    }
+}
 
 const QUOTE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -17,14 +114,17 @@ fn quoted(bytes: &[u8]) -> String {
 
 pub struct Redactor {
     proxy: Option<Regex>,
-    literal: Option<String>,
+    credentials: Vec<String>,
 }
 
 impl Redactor {
-    pub fn with_codex_credential(mut self) -> Self {
-        self.literal = std::env::var("CODEX_API_KEY")
-            .ok()
-            .filter(|s| !s.is_empty());
+    pub fn with_credentials<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        self.credentials = names
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))
+            .collect();
+        self.credentials
+            .sort_unstable_by_key(|key| std::cmp::Reverse(key.len()));
         self
     }
     pub fn from_env() -> io::Result<Self> {
@@ -100,7 +200,7 @@ impl Redactor {
         if forms.is_empty() {
             return Ok(Self {
                 proxy: None,
-                literal: None,
+                credentials: Vec::new(),
             });
         }
         forms.remove("");
@@ -155,17 +255,17 @@ impl Redactor {
                 Regex::new(&patterns.join("|"))
                     .map_err(|_| io::Error::other("could not initialize proxy output redaction"))?,
             ),
-            literal: None,
+            credentials: Vec::new(),
         })
     }
 
     pub fn redact_report(&self, value: &mut Value) {
-        if self.proxy.is_none() && self.literal.is_none() {
+        if self.proxy.is_none() && self.credentials.is_empty() {
             return;
         }
         match value {
             Value::String(text) => {
-                if let Some(key) = &self.literal {
+                for key in &self.credentials {
                     if text.contains(key) {
                         *text = text.replace(key, "[REDACTED]");
                     }

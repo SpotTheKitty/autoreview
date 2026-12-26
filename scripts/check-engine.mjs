@@ -29,7 +29,10 @@ const report = {findings: [{title: "Include the discount threshold", body: "An o
   priority: "P2", confidence: 1, category: "regression", code_location: {file_path: "discount.js", line: 3},
   source_attribution: null}], overall_correctness: "patch is incorrect", overall_confidence: 1,
   overall_explanation: "The inclusive threshold became exclusive.", review_completion: "complete"};
-const reportText = JSON.stringify(report);
+const checkPiCredentials = engine === "pi" && fixture && values.stream;
+if (checkPiCredentials) report.findings[0].body += " Provider values [REDACTED] and [REDACTED].";
+const expectedReportText = JSON.stringify(report);
+let reportText = expectedReportText;
 const changedLine = "return total > 100;";
 const root = mkdtempSync(join(tmpdir(), "autoreview-engine-"));
 const repo = join(root, "repo");
@@ -343,7 +346,10 @@ try {
     "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
     "--output",humanPath,"--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
-  if (values.stream) args.push("--stream-engine-output");
+  if (values.stream) {
+    if (engine === "pi") env.AUTOREVIEW_STREAM_ENGINE_OUTPUT = "1";
+    else args.push("--stream-engine-output");
+  }
   if (engine === "claude") {
     if (values["claude-tools"] === undefined) args.push("--no-tools","--no-web-search");
     else if (values["claude-tools"] !== "default") args.push("--claude-allowed-tools",values["claude-tools"]);
@@ -406,15 +412,35 @@ try {
       const human=readFileSync(humanPath);
       rmSync(statusPath); rmSync(reportPath); rmSync(humanPath);
       const directEnv = Object.fromEntries(Object.entries(env).filter(([k])=>k.toLowerCase() !== "path"));
+      if (checkPiCredentials) {
+        // The oracle supplies the expected public text. The native loopback
+        // response includes both a standard and an explicitly allowed synthetic key.
+        directEnv.GEMINI_API_KEY = "synthetic-stream-credential";
+        directEnv.QUALIFICATION_ACCESS_TOKEN = "synthetic-stream-credential-extra";
+        directEnv.AUTOREVIEW_PROVIDER_ENV_ALLOW += ",QUALIFICATION_ACCESS_TOKEN";
+        reportText = expectedReportText.replace("[REDACTED] and [REDACTED]",
+          directEnv.GEMINI_API_KEY + " and " + directEnv.QUALIFICATION_ACCESS_TOKEN);
+      }
       const direct = spawn(native,args.slice(args.indexOf("--mode")),
         {cwd:repo,env:{...directEnv,PATH:path},stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
       let detail="";
-      direct.stdout.resume();
+      let printed = "";
+      direct.stdout.on("data", bytes => { if (engine === "pi") printed = (printed + bytes).slice(-16000); });
       direct.stderr.on("data", bytes => {detail=(detail+bytes).slice(-1500);});
       const exit = await new Promise((yes,no)=>{direct.once("error",no);direct.once("close",yes);});
       if (fixtureError) throw fixtureError;
       assert.equal(exit,0,detail);
-      if (values.stream) assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
+      if (engine === "pi") {
+        for (const output of [diagnostic, printed]) {
+          assert.equal(output.split(/\r?\n/).filter(line => line === expectedReportText).length, values.stream ? 1 : 0);
+        }
+      }
+      if (checkPiCredentials) {
+        for (const text of [printed, detail, ...[humanPath, reportPath, statusPath].map(p => readFileSync(p, "utf8"))]) {
+          assert.ok(!text.includes(directEnv.GEMINI_API_KEY), "operator output included a synthetic credential");
+        }
+      }
+      if (values.stream && engine === "claude") assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
       assert.ok(requests > start && delivered, "native review failed to deliver the changed line");
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);

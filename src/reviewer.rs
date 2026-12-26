@@ -249,6 +249,19 @@ fn external_profile(
 }
 
 impl<'a> Runner<'a> {
+    pub fn output_redactor(&self) -> io::Result<crate::display::Redactor> {
+        let redactor = crate::display::Redactor::from_env()?;
+        Ok(match self.settings.engine {
+            Engine::Codex => redactor.with_credentials(["CODEX_API_KEY"]),
+            Engine::Pi => redactor.with_credentials(
+                ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"]
+                    .into_iter()
+                    .chain(self.provider_keys.iter().map(String::as_str)),
+            ),
+            _ => redactor,
+        })
+    }
+
     pub fn new(
         repo: &Repository,
         bin: &Path,
@@ -848,10 +861,16 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             timeout,
             signal,
-            if settings.stream {
-                Output::EngineStream("claude")
-            } else {
-                Output::Plain
+            match (settings.engine, settings.stream) {
+                (Engine::Claude, true) => Output::EngineStream("claude"),
+                (Engine::Pi, true) => {
+                    let sink = self
+                        .output_redactor()
+                        .and_then(crate::display::StreamSink::new)
+                        .map_err(|_| Failure::new("runtime_error"))?;
+                    Output::PiStream(sink)
+                }
+                _ => Output::Plain,
             },
         )
         .map_err(|mut failure| {
@@ -975,7 +994,10 @@ impl<'a> Runner<'a> {
         let mut display = self
             .settings
             .stream
-            .then(crate::codex_stream::Display::new)
+            .then(|| {
+                self.output_redactor()
+                    .and_then(crate::codex_stream::Display::new)
+            })
             .transpose()
             .map_err(|_| Failure::new("runtime_error"))?;
         let events = supervise(
@@ -1082,6 +1104,7 @@ pub fn discovered_base(
 
 enum Output<'a> {
     Plain,
+    PiStream(crate::display::StreamSink),
     GitFile(&'a mut File, u64, bool),
     #[cfg(unix)]
     Diagnostic,
@@ -1156,7 +1179,7 @@ impl LogCursor {
         };
         let mut stopped = false;
         for row in self.partial[..complete].split_inclusive(|&b| b == b'\n') {
-            if stop(row.strip_suffix(b"\n").unwrap_or(row))? {
+            if stop(row)? {
                 stopped = true;
                 break;
             }
@@ -1166,7 +1189,7 @@ impl LogCursor {
     }
 }
 
-fn codex_row(
+fn reviewer_row(
     mode: &mut Output<'_>,
     auth: &mut crate::codex::AuthStop,
     row: &[u8],
@@ -1175,6 +1198,14 @@ fn codex_row(
     timeout: Duration,
     signal: &AtomicUsize,
 ) -> io::Result<bool> {
+    // Pi's print protocol is plain text on stdout and stderr. Keep line
+    // endings for display while the original stdout stays intact for validation.
+    if let Output::PiStream(sink) = mode {
+        let text = String::from_utf8_lossy(row).replace("\r\n", "\n");
+        sink.write(stderr, text, start, timeout, signal)?;
+        return Ok(false);
+    }
+    let row = row.strip_suffix(b"\n").unwrap_or(row);
     let Output::Codex(_, _, stream) = mode else {
         unreachable!()
     };
@@ -1219,7 +1250,8 @@ fn supervise(
         _ => None,
     };
     let codex = matches!(mode, Output::Codex(..));
-    let mut stream = (progress.is_some() || codex)
+    let line_stream = codex || matches!(mode, Output::PiStream(_));
+    let mut stream = (progress.is_some() || line_stream)
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
@@ -1246,7 +1278,7 @@ fn supervise(
         cmd.stdout(Stdio::null())
             .stderr(output.try_clone().map_err(problem)?);
     }
-    let mut diagnostics = codex
+    let mut diagnostics = line_stream
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
@@ -1287,7 +1319,7 @@ fn supervise(
                 Ok(m) => {
                     let prior = stderr_cursor.offset;
                     let result = stderr_cursor.visit(log.as_file_mut(), m.len(), eof, |row| {
-                        codex_row(&mut mode, &mut auth_stop, row, true, start, timeout, signal)
+                        reviewer_row(&mut mode, &mut auth_stop, row, true, start, timeout, signal)
                     });
                     if stderr_cursor.offset > prior {
                         if let Output::Codex(_, _, Some(display)) = &mut mode {
@@ -1309,8 +1341,8 @@ fn supervise(
                 let reader = stream.as_mut().unwrap().as_file_mut();
                 let prior = stdout_cursor.offset;
                 let result = stdout_cursor.visit(reader, m.len(), eof, |row| {
-                    if codex {
-                        return codex_row(
+                    if line_stream {
+                        return reviewer_row(
                             &mut mode,
                             &mut auth_stop,
                             row,

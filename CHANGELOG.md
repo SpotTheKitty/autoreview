@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Honor `AUTOREVIEW_STREAM_ENGINE_OUTPUT=1` for reviewer progress. Pi now streams its printed response and diagnostics with credential redaction and terminal escaping. The final report and status still use the validated result.
+
 * Isolate personal profile instructions during Codex ephemeral-store reviews. Saved-login status still uses the configured operator profile when selecting a fallback provider.
 
 * Qualify Homebrew installation, native upgrade, installed reviews and Python rollback on Linux x64 and ARM64 alongside macOS. Hosted Linux images without Homebrew use a pinned official installer.

@@ -379,7 +379,7 @@ try {
   const checkStream = async () => {
     streamTurnSeen=false;
     const args=stageArgs("first-turn");
-    const run=await review("stream",[...args,"--expect-findings"]);
+    const run=await review("stream",["--engine-stage-dir",args[2],"--expect-findings"],false,undefined,repo,{AUTOREVIEW_STREAM_ENGINE_OUTPUT:"1"});
     assert.equal(run.code,0,run.diagnostic);
     assert.equal(run.status.status,"findings");
     assert.ok(run.diagnostic.includes("codex usage: input_tokens=10"));

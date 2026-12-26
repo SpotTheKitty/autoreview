@@ -70,7 +70,7 @@ impl Options {
                 codex_config: Vec::new(),
                 codex_route: None,
                 codex_auth_fallback: false,
-                stream: false,
+                stream: env::var_os("AUTOREVIEW_STREAM_ENGINE_OUTPUT").is_some_and(|v| v == "1"),
                 stage_dir: None,
                 claude_rules: vec![],
                 openclaw_config: None,
@@ -278,14 +278,9 @@ impl Options {
         if selected == reviewer::Engine::Codex && !tools {
             return Err(io::Error::other("--no-tools is unsupported for Codex"));
         }
-        if opt.settings.stream
-            && !matches!(
-                selected,
-                reviewer::Engine::Codex | reviewer::Engine::Claude | reviewer::Engine::Amp
-            )
-        {
+        if opt.settings.stream && selected == reviewer::Engine::OpenClaw {
             return Err(io::Error::other(
-                "stream-engine-output requires native Codex, Claude or Amp",
+                "--stream-engine-output is unsupported for OpenClaw",
             ));
         }
         if selected == reviewer::Engine::OpenClaw && opt.settings.stage_dir.is_some() {
@@ -1042,11 +1037,9 @@ pub(crate) fn run_with_repository(
     if let Err(f) = check(&plan, &runner, &evidence_hash, true) {
         return status.failed(f, Some(&usage));
     }
-    let redactor = crate::display::Redactor::from_env()?;
-    let redactor = if engine == reviewer::Engine::Codex {
-        redactor.with_codex_credential()
-    } else {
-        redactor
+    let redactor = match runner.direct() {
+        Some(runner) => runner.output_redactor()?,
+        None => crate::display::Redactor::from_env()?,
     };
     redactor.redact_report(&mut report);
     match &plan {
