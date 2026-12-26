@@ -107,7 +107,7 @@ const server=createServer(async(req,res)=>{
     const kind=readFileSync(behavior,"utf8");
     // A noninteractive POSIX review must be able to run an ordinary read in
     // its private shell. The tool result is the next request's evidence.
-    const shellProbe = (kind === "login-file" || kind === "login-namespace-ephemeral-key") && process.platform !== "win32";
+    const shellProbe = (kind === "login-file" || kind === "login-namespace-ephemeral-key" || kind.startsWith("os-keyring-")) && process.platform !== "win32";
     const shellResult = shellProbe && request.input.find(item =>
       item.type === "function_call_output" && item.call_id === "private_home");
     if (shellResult) {
@@ -144,7 +144,7 @@ const server=createServer(async(req,res)=>{
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
     const checksDiscount=kind!=="calibration-benign" && !emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
     if (checksDiscount && !shellResult) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
-    if (checksDiscount && kind!=="clean" && !kind.startsWith("login-")) {
+    if (checksDiscount && !shellResult && kind!=="clean" && !kind.startsWith("login-")) {
       assert.ok(input.includes("return total > 100;"), "review prompt omitted new source for "+kind);
       delivered++;
     }
@@ -455,16 +455,38 @@ try {
           cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
         });
         writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
+        const marker = "saved-login-qualification-guide";
+        writeFileSync(join(repo, "AGENTS.md"), marker + "-checkout", { flag: "wx" });
+        writeFileSync(join(external, "AGENTS.md"), marker + "-profile", { flag: "wx" });
+        const override = join(external, "AGENTS.override.md");
+        const includedGuides = new Set();
         for (const store of ["keyring","auto"]) {
           writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
           assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
           const before = requests;
-          const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
-          assert.equal(result.code, 0, result.diagnostic);
-          assert.equal(result.status.status, "findings");
-          assert.equal(requests, before + 1);
-          assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
+          let observed = 0;
+          loginState.checkInstructions = request => {
+            const text = JSON.stringify(request);
+            for (const guide of ["checkout", "profile", "refresh"]) {
+              if (text.includes(marker + "-" + guide)) includedGuides.add(store + "/" + guide);
+            }
+            if (++observed === 1) writeFileSync(override, marker + "-refresh", { flag: "wx" });
+          };
+          // POSIX refreshes within the same review after the private shell read.
+          // Windows reopens the profile on a second launch with the saved login.
+          for (let attempt = 0; attempt < (win ? 2 : 1); attempt++) {
+            const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
+            assert.equal(result.code, 0, result.diagnostic);
+            assert.equal(result.status.status, "findings");
+            assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
+          }
+          assert.equal(requests, before + 2);
+          assert.equal(observed, 2);
+          assert.ok(!existsSync(join(external, "auth.json")), "review created a file credential");
+          delete loginState.checkInstructions;
+          rmSync(override);
         }
+        assert.deepEqual([...includedGuides], [], "saved login included personal instructions");
       } catch (error) {
         loginError=error;
         throw error;
@@ -475,7 +497,7 @@ try {
         ]);
       }
     });
-    keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true };
+    keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", isolated_requests: 4, logged_out: true };
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
