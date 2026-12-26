@@ -12,6 +12,7 @@ import { parseArgs } from "node:util";
 
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
+  "large-prompt": {type: "boolean"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
   "claude-tools": {type:"string"},
 }});
@@ -21,6 +22,8 @@ const engine = positionals[2];
 assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
 const fixture = values["fixture-provider"] === true;
 assert.ok(!fixture || ["codex","claude","pi","openclaw"].includes(engine));
+assert.ok(!values["large-prompt"] || (fixture && engine === "pi"));
+const largeInstruction = values["large-prompt"] ? "Review the threshold. ".repeat(200_000) : "";
 const timeout = Number(values.timeout);
 assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
 console.log("Engine comparison with", referenceRelease(helper));
@@ -103,7 +106,7 @@ async function configureFixture() {
       let bytes = 0;
       for await (const chunk of req) {
         bytes += chunk.length;
-        assert.ok(bytes <= 4_000_000,"synthetic request exceeds fixture budget");
+        assert.ok(bytes <= (largeInstruction ? 6_000_000 : 4_000_000),"synthetic request exceeds fixture budget");
         chunks.push(chunk);
       }
       const body = JSON.parse(Buffer.concat(chunks));
@@ -112,7 +115,9 @@ async function configureFixture() {
         return;
       }
       requests++;
-      delivered ||= JSON.stringify(body.messages ?? body.input).includes(changedLine);
+      const input = JSON.stringify(body.messages ?? body.input);
+      delivered ||= input.includes(changedLine);
+      if (largeInstruction) assert.ok(input.includes(largeInstruction), "provider lost part of the large prompt file");
       if (pathname === "/v1/responses") {
         assert.equal(engine,"codex");
         assert.equal(body.stream,true);
@@ -158,7 +163,7 @@ async function configureFixture() {
   const home = join(root, "home");
   mkdirSync(home, {mode:0o700});
   Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
-  const model = {id:"reviewer", name:"Fixture reviewer", contextWindow:64000, maxTokens:4096, input:["text"], reasoning:false};
+  const model = {id:"reviewer", name:"Fixture reviewer", contextWindow:largeInstruction ? 2_000_000 : 64000, maxTokens:4096, input:["text"], reasoning:false};
   const provider = {baseUrl:url + "/v1", api:"openai-completions", apiKey:"fixture", models:[model]};
   if (engine === "codex") {
     const dir = join(home,"codex");
@@ -346,6 +351,11 @@ try {
     "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
     "--output",humanPath,"--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
+  if (largeInstruction) {
+    assert.ok(Buffer.byteLength(largeInstruction) > 4 * 1024 * 1024);
+    writeFileSync(join(repo,"review-instructions.txt"),largeInstruction);
+    args.push("--prompt-file","review-instructions.txt","--max-prompt-bytes","５_２４２_８８０","--max-review-passes","١");
+  }
   if (values.stream) {
     if (engine === "pi") env.AUTOREVIEW_STREAM_ENGINE_OUTPUT = "1";
     else args.push("--stream-engine-output");
@@ -392,6 +402,7 @@ try {
     const actual = JSON.parse(readFileSync(reportPath));
     assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
     if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
+    if (largeInstruction) assert.equal(requests,1,"released helper must complete the large review in one pass");
     if (fixture && ["claude","pi","openclaw"].includes(engine)) {
       const win = process.platform === "win32", gitName = win ? "git.exe" : "git";
       const execPath = execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
@@ -442,6 +453,7 @@ try {
       }
       if (values.stream && engine === "claude") assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
       assert.ok(requests > start && delivered, "native review failed to deliver the changed line");
+      if (largeInstruction) assert.equal(requests-start,1,"native helper must complete the large review in one pass");
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);

@@ -27,7 +27,10 @@ const finding = { title: "Include the threshold itself", body: "A total of 100 s
   source_attribution: null };
 const incorrect = { ...clean, findings: [finding], overall_correctness: "patch is incorrect" };
 const cases = [
-  { name: "complete", code: 0, status: "scoped-clean", report: clean },
+  // A planner ceiling larger than addressable memory still sends just the
+  // measured prompt. The guest applies its wire limit to that request.
+  { name: "complete", code: 0, status: "scoped-clean", report: clean,
+    options: ["--max-prompt-bytes","18446744073709551616"] },
   { name: "render-and-redact", code: 1, status: "findings", options: ["--max-priority","P2"],
     report: {...incorrect, overall_confidence: 1.2e-7, findings:[{...finding,title:"Threshold\u202e",body:"orders\nqualify\twith synthetic-pass"}]} },
   { name: "filtered", code: 1, status: "filtered", report: incorrect },
@@ -180,6 +183,19 @@ try {
     assert.equal(candidate.advisoryText,reference.advisoryText);
   }
   writeFileSync(join(repo, "policy.md"), "uncommitted replacement policy with different length\n");
+  // This input fits the review budget in UTF-8, but its escaped guest request
+  // exceeds the transport limit. Neither producer may publish the exchange.
+  writeFileSync(join(repo,"large-context.txt"),"é".repeat(670_000));
+  for (const producer of [oracle,[binary]]) {
+    const exchange = join(root,"oversized-exchange");
+    const proof = spawnSync(producer[0],[...producer.slice(1),"--mode","branch","--base",base,
+      "--engine","openclaw","--native-handoff",exchange,"--prompt-file","large-context.txt",
+      "--max-prompt-bytes","5242880"],{cwd:repo,env,encoding:"utf8",timeout:30000});
+    assert.equal(proof.status,1,proof.stderr);
+    assert.match(proof.stderr,/native handoff request 1\/1 exceeds 4000000 bytes/);
+    assert.ok(!existsSync(exchange),"oversized guest request published an exchange");
+  }
+  rmSync(join(repo,"large-context.txt"));
   writeFileSync(join(repo, "examples.txt"), Array.from({ length: 2000 }, (_, i) =>
     `Example ${i}: totals exactly equal to 100 qualify.\n`).join(""));
   for(const producer of [oracle,[binary]]) {

@@ -122,6 +122,15 @@ fn help_and_missing_values_stop_before_repository_or_reviewer_access() {
                 .success()
         );
     }
+    for budget in ["0", "-1", "_1", "1_", "1__2", "①", "18446744073709551616x"] {
+        let out = autoreview(dir.path(), &["--max-prompt-bytes", budget, "--help"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("positive integer")
+        );
+    }
     assert!(
         autoreview(dir.path(), &["--prompt=--dry-run", "--help"])
             .status

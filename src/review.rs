@@ -165,7 +165,7 @@ impl Options {
                 "--engine-timeout-seconds" => timeout = Some(nonblank()?),
                 "--max-review-passes" => requested_passes = Some(value()?),
 
-                "--max-prompt-bytes" => opt.budget = value()?.parse().map_err(io::Error::other)?,
+                "--max-prompt-bytes" => opt.budget = positive_budget(flag, value()?)?,
                 "--preflight-output" => opt.preflight = Some(nonblank()?.into()),
                 "--preflight-repo" => opt.preflight_repo = Some(nonblank()?.to_owned()),
                 "--output" => opt.human = Some(nonblank()?.into()),
@@ -200,7 +200,7 @@ impl Options {
             }
         }
         if let Some(value) = requested_passes {
-            opt.max_passes = value.parse().map_err(io::Error::other)?;
+            opt.max_passes = positive_budget("--max-review-passes", value)?;
         }
         opt.mode = match mode {
             "uncommitted" => "local",
@@ -348,21 +348,60 @@ impl Options {
             ));
         }
         if !verdict::priority(&opt.threshold)
-            || opt.max_passes == 0
-            || opt.budget == 0
-            || opt.budget > 4_194_304
             || opt.timeout.is_zero()
             || (matches!(selected, reviewer::Engine::Codex | reviewer::Engine::Claude)
                 && opt.settings.model.is_empty())
             || opt.settings.model.starts_with('-')
             || opt.settings.thinking.starts_with('-')
         {
-            return Err(io::Error::other(
-                "invalid priority, model, timeout, pass count or prompt budget (1..4194304 bytes)",
-            ));
+            return Err(io::Error::other("invalid priority, model or timeout"));
         }
         Ok(Some(opt))
     }
+}
+
+fn positive_budget(flag: &str, value: &str) -> io::Result<usize> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{flag} requires a positive integer"),
+        )
+    };
+    let value = value.trim();
+    let mut total = 0usize;
+    for group in value.strip_prefix('+').unwrap_or(value).split('_') {
+        if group.is_empty() {
+            return Err(invalid());
+        }
+        for c in group.chars() {
+            let digit = decimal_digit(c).ok_or_else(invalid)?;
+            // These options bound actual data. An upper bound beyond usize::MAX
+            // has the same effect as usize::MAX and never determines an allocation.
+            total = total.saturating_mul(10).saturating_add(digit as usize);
+        }
+    }
+    if total == 0 {
+        Err(invalid())
+    } else {
+        Ok(total)
+    }
+}
+
+fn decimal_digit(c: char) -> Option<u32> {
+    use unicode_general_category::{GeneralCategory::DecimalNumber, get_general_category};
+    if c.is_ascii() {
+        return c.to_digit(10);
+    }
+    if get_general_category(c) != DecimalNumber {
+        return None;
+    }
+    // Unicode encodes decimal digits in ordered groups of ten. Adjacent
+    // groups (such as mathematical digits) restart at zero.
+    let mut start = c as u32;
+    while char::from_u32(start - 1).is_some_and(|p| get_general_category(p) == DecimalNumber) {
+        start -= 1;
+    }
+    Some((c as u32 - start) % 10)
 }
 #[derive(Default)]
 struct Overrides(std::collections::BTreeMap<String, String>);

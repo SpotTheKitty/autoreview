@@ -179,6 +179,18 @@ struct Request<'a> {
 
 impl Request<'_> {
     fn encode(&self, number: usize, prompt: &str) -> io::Result<(Vec<u8>, String)> {
+        let check_size = |bytes: usize| -> io::Result<()> {
+            if bytes as u64 > REQUEST_LIMIT {
+                return Err(io::Error::other(format!(
+                    "native handoff request {number}/{} exceeds {REQUEST_LIMIT} bytes; reduce --max-prompt-bytes",
+                    self.count
+                )));
+            }
+            Ok(())
+        };
+        // Escaping only grows the request. Skip hashing and JSON copies when
+        // the raw prompt alone is already too large for the guest transport.
+        check_size(prompt.len())?;
         let digest = hex::encode(Sha256::digest(prompt.as_bytes()));
         let encoded = crate::wire::encode(
             &json!({"protocol":"autoreview-exec-v1","admitted_model":true,
@@ -186,12 +198,7 @@ impl Request<'_> {
             "prompt_bytes":prompt.len(),"prompt_sha256":digest,"model":self.model,"thinking":self.thinking,
             "engine_timeout_seconds":self.timeout,"timeout_owner":"host","max_result_bytes":RESULT_LIMIT}),
         );
-        if encoded.len() as u64 > REQUEST_LIMIT {
-            return Err(io::Error::other(format!(
-                "native handoff request {number}/{} exceeds {REQUEST_LIMIT} bytes; reduce --max-prompt-bytes",
-                self.count
-            )));
-        }
+        check_size(encoded.len())?;
         Ok((encoded, digest))
     }
 }
@@ -406,5 +413,17 @@ mod tests {
             14
         );
         assert!(req.encode(2, &"🦊".repeat(350_000)).is_err());
+        assert!(
+            req.encode(2, &"x".repeat(REQUEST_LIMIT as usize + 1))
+                .is_err()
+        );
+
+        // Both payload lengths have seven decimal digits in prompt_bytes.
+        let sample = "x".repeat(1_000_000);
+        let overhead = req.encode(2, &sample).unwrap().0.len() - sample.len();
+        let mut exact = "x".repeat(REQUEST_LIMIT as usize - overhead);
+        assert_eq!(req.encode(2, &exact).unwrap().0.len() as u64, REQUEST_LIMIT);
+        exact.push('x');
+        assert!(req.encode(2, &exact).is_err());
     }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Accept caller-selected review prompt budgets above 4 MiB. OpenClaw guest exchanges still check the size of each encoded request before publishing any pass.
+
 * Honor `AUTOREVIEW_STREAM_ENGINE_OUTPUT=1` for reviewer progress. Pi now streams its printed response and diagnostics with credential redaction and terminal escaping. The final report and status still use the validated result.
 
 * Isolate personal profile instructions during Codex ephemeral-store reviews. Saved-login status still uses the configured operator profile when selecting a fallback provider.
