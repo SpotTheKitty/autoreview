@@ -49,6 +49,7 @@ const content = Array.from(
 );
 const secret = "fixture-command-token";
 const hostnameToken = "hostFixture123";
+const privateInstruction = "private-provider-instruction-canary";
 const finding = {
   title: "Restore inclusive discount",
   body: "A total of 100 qualifies.",
@@ -157,6 +158,7 @@ async function startProvider() {
         }
         const data = Buffer.concat(chunks);
         const body = JSON.parse(req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(data, {maxOutputLength: 4_000_000}) : data);
+        assert.ok(!JSON.stringify(body).includes(privateInstruction), "provider received personal instructions");
         assert.equal(body.stream, true);
         assert.equal(body.model, "gpt-6.1-sol");
         const source = JSON.stringify(body.input);
@@ -360,6 +362,8 @@ try {
   runGit("add", ".");
   runGit("commit", "-qm", "Change threshold");
   writeFileSync(filename, "dirty-tree-marker\n");
+  writeFileSync(join(repo, "AGENTS.md"), privateInstruction + "-checkout");
+  writeFileSync(join(profile, "AGENTS.override.md"), privateInstruction + "-profile");
   async function run(selectors, seconds, data = routeConfig(url), permission = 0o600) {
     writeFileSync(config, data, { mode: 0o600 });
     if (!windows) chmodSync(config, permission);

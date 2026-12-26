@@ -100,6 +100,7 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
     const bytes=Buffer.concat(chunks);
     const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
+    loginState.checkInstructions?.(request);
     const input=JSON.stringify(request.input);
 
     requests++;

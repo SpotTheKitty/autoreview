@@ -63,7 +63,20 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
   const auth = join(external, "auth.json"),
     config = join(external, "config.toml");
   const save = (v) => writeFileSync(auth, JSON.stringify(v), { mode: 0o600 });
+  const callerInstructions = join(repo, "AGENTS.md");
+  const marker = "file-login-private-instruction-canary";
+  writeFileSync(callerInstructions, marker + "-checkout", { flag: "wx" });
   try {
+    // The untracked checkout guide is outside the selected commit. The profile
+    // override appears after inference starts, before the POSIX shell follow-up.
+    writeFileSync(join(external, "AGENTS.md"), marker + "-profile", { flag: "wx" });
+    let observed = 0;
+    state.checkInstructions = (request) => {
+      assert.ok(!JSON.stringify(request).includes(marker), "file-backed review included personal instructions");
+      if (++observed === 1) {
+        writeFileSync(join(external, "AGENTS.override.md"), marker + "-refresh", { flag: "wx" });
+      }
+    };
     save({ OPENAI_API_KEY: "fixture-file" });
     writeFileSync(config, 'cli_auth_credentials_store="file"\nforced_login_method="api"\n');
     delete env.CODEX_API_KEY;
@@ -125,6 +138,10 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     result = await review("login-subscription");
     assert.equal(result.code, 0, result.diagnostic);
     assert.equal(state.refresh, refreshed);
+    assert.equal(observed, requests() - beforeFile);
+    delete state.checkInstructions;
+    rmSync(join(external, "AGENTS.override.md"));
+    rmSync(join(external, "AGENTS.md"));
     env.CODEX_API_KEY = "fixture";
     const saved = readFileSync(auth);
     const namespaceConfig = (store) => writeFileSync(config,
@@ -185,6 +202,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     console.log(
       JSON.stringify({
         codex_file_login: true,
+        isolated_file_login_requests: observed,
         managed_policy_denial: true,
         credential_refresh_persisted: true,
         ephemeral_exec: true,
@@ -193,6 +211,8 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
       }),
     );
   } finally {
+    delete state.checkInstructions;
+    rmSync(callerInstructions, { force: true });
     delete env.CODEX_HOME;
     env.CODEX_API_KEY = "fixture";
     state.deny = false;
