@@ -24,6 +24,14 @@ fn command(program: &str, root: &Path) -> Command {
     for key in ["HOME", "USERPROFILE", "TMPDIR", "TMP", "TEMP"] {
         cmd.env(key, root);
     }
+    if cfg!(windows) && program == BIN {
+        // The guest has per-command TEMP but no admitted operator profile.
+        // Reject any accidental use of caller config rooted in the checkout.
+        cmd.env_remove("HOME")
+            .env_remove("USERPROFILE")
+            .env("GIT_CONFIG_GLOBAL", root.join("repo/.git/operator-config"))
+            .env("XDG_CONFIG_HOME", root.join("repo/.git/operator-xdg"));
+    }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C");
     cmd
 }
@@ -145,6 +153,32 @@ fn response(pass: &Value, model: &str, final_report: &str) -> Value {
     json!({"run_id":pass["run_id"],"pass":pass["pass"],"prompt_sha256":pass["prompt_sha256"],
         "status":"done","model":format!("fixture/{model}"),
         "output":json!({"ok":true,"status":"ok","provider":"fixture","model":model,"final":final_report}).to_string()})
+}
+
+#[test]
+fn reviews_an_explicit_non_main_branch_base() {
+    let root = fixture();
+    git(root.path(), &["branch", "maintenance-base"]);
+    fs::write(
+        root.path().join("repo/change.js"),
+        "export const changed = true;\n",
+    )
+    .unwrap();
+    git(root.path(), &["add", "change.js"]);
+    git(root.path(), &["commit", "-qm", "Add maintenance change"]);
+    let mut guest = Guest::start(
+        root.path(),
+        &["--mode", "branch", "--base", "maintenance-base"],
+    );
+    let pass = guest.pass(1);
+    assert!(
+        pass["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("+export const changed = true;")
+    );
+    guest.send(&response(&pass, "selected", CLEAN));
+    assert_eq!(guest.finish(0)["status"]["report_produced"], true);
 }
 
 #[test]
