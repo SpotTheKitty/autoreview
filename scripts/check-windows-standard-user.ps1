@@ -1,8 +1,10 @@
 # Runs only in the disposable windows-11-arm workflow VM. Public runtime inputs
 # stay in the job workspace; the standard account creates every mutable fixture.
+[CmdletBinding(DefaultParameterSetName = 'Full')]
 param(
     [Parameter(Mandatory)][string]$Gateway,
-    [Parameter(Mandatory)][string]$Skill,
+    [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Skill,
+    [Parameter(Mandatory, ParameterSetName = 'GitOnly')][switch]$GitOnly,
     [Parameter(Mandatory)][string]$Node,
     [Parameter(Mandatory)][string]$Git,
     [Parameter(Mandatory)][string]$Rustc,
@@ -15,8 +17,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
-$gatewayRevision = '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2'
+$gatewayRevision = if ($GitOnly) {
+    'e31464527161671f91eb24b19b843bda7966460e'
+} else {
+    '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2'
+}
 $guestRevision = '52400cc1a2a4376ac8c0b8b9af6cc426bbb6daec'
+$suite = if ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
+$usedGuest = if ($GitOnly) { $null } else { $guestRevision }
+$testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
+$expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
+if (!$GitOnly) {
+    $testPaths = @('test/e2e/mxc-autoreview-duplex.live.test.ts') + $testPaths
+    $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy') + $expected
+}
 
 function Assert-Owned([string]$Path, [string]$Sid) {
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -90,9 +104,11 @@ if ($Child) {
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
         $env:OPENCLAW_E2E_MXC = '1'
-        $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
         $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
-        $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
+        if (!$GitOnly) {
+            $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
+            $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
+        }
         $env:OPENCLAW_VITEST_RUNTIME = 'node'
         $env:CI = '1'
         $env:NO_COLOR = '1'
@@ -123,19 +139,17 @@ if ($Child) {
         $env:PNPM_HOME = $bin
         & $Node $corepack enable --install-directory $bin
         & $Node $corepack pnpm install --frozen-lockfile
-        & $Node $corepack pnpm build:runtime
         Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
-        Assert-Owned (Join-Path $source 'dist') $ExpectedSid
+        if (!$GitOnly) {
+            & $Node $corepack pnpm build:runtime
+            Assert-Owned (Join-Path $source 'dist') $ExpectedSid
+        }
         & $Rustc -vV
         & $Git --version
-        $expected = @(
-            'runs the installed Rust guest through Windows MXC with caller model and cancellation policy',
-            'checks Git ownership for host and guest-created worktrees inside Windows MXC'
-        )
         $report = Join-Path $root 'vitest.json'
         $log = Join-Path $root 'vitest.log'
         & $Node --import ./scripts/tsx.mjs scripts/test-live.mts --no-quiet -- `
-            test/e2e/mxc-autoreview-duplex.live.test.ts test/e2e/mxc-autoreview-git.live.test.ts `
+            @testPaths `
             --reporter=verbose --reporter=json "--outputFile=$report" 2>&1 |
             Tee-Object -FilePath $log
         if ($LASTEXITCODE -ne 0) { throw "Windows live tests exited $LASTEXITCODE." }
@@ -143,10 +157,10 @@ if ($Child) {
         Assert-Owned $log $ExpectedSid
         $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
         $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
-        if ($result.numTotalTests -ne 2 -or $result.numPassedTests -ne 2 -or
+        if ($result.numTotalTests -ne $expected.Count -or $result.numPassedTests -ne $expected.Count -or
             $result.numPendingTests -ne 0 -or $result.numTodoTests -ne 0 -or
-            $cases.Count -ne 2 -or @($cases | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
-            throw 'Both standard-user live tests must pass without skips.'
+            $cases.Count -ne $expected.Count -or @($cases | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
+            throw 'Every selected standard-user live test must pass without skips.'
         }
         foreach ($title in $expected) {
             if (@($cases | Where-Object { $_.title -ceq $title }).Count -ne 1) {
@@ -171,12 +185,16 @@ if ($Child) {
             }
         }
         $receipt = @{
-            sid = $ExpectedSid; gateway = $gatewayRevision; guest = $guestRevision
-            passed = 2; skipped = 0; sameOwner = $true; stagedControl = $true
-            callerModel = $true; allowed = $true; denied = $true; revoked = $true; interrupted = $true
+            sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
+            passed = $expected.Count; skipped = 0; sameOwner = $true; stagedControl = $true
+        }
+        if (!$GitOnly) {
+            foreach ($key in @('callerModel', 'allowed', 'denied', 'revoked', 'interrupted')) {
+                $receipt[$key] = $true
+            }
         }
         $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'result.json')
-        Write-Output 'Standard account passed both MXC tests, staged finding, caller policy, and same-owner Git control.'
+        Write-Output "Standard account passed $suite with $($expected.Count) tests and zero skips."
         exit 0
     } catch {
         Write-Error $_ -ErrorAction Continue
@@ -248,8 +266,14 @@ try {
     # construct the target user's environment instead of inheriting runner secrets.
     foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
         '-Child', '-ExpectedSid', $sid, '-RunName', $RunName, '-SourceSha256', $SourceSha256,
-        '-Gateway', $Gateway, '-Skill', $Skill, '-Node', $Node, '-Git', $Git, '-Rustc', $Rustc)) {
+        '-Gateway', $Gateway, '-Node', $Node, '-Git', $Git, '-Rustc', $Rustc)) {
         $start.ArgumentList.Add($argument)
+    }
+    if ($GitOnly) {
+        $start.ArgumentList.Add('-GitOnly')
+    } else {
+        $start.ArgumentList.Add('-Skill')
+        $start.ArgumentList.Add($Skill)
     }
     $process = [System.Diagnostics.Process]::Start($start)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
@@ -262,8 +286,8 @@ try {
     $receiptPath = Join-Path (Join-Path $targetProfile[0].LocalPath $RunName) 'result.json'
     Assert-Owned $receiptPath $sid
     $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
-    if ($receipt.sid -cne $sid -or $receipt.gateway -cne $gatewayRevision -or
-        $receipt.guest -cne $guestRevision -or $receipt.passed -ne 2 -or $receipt.skipped -ne 0) {
+    if ($receipt.sid -cne $sid -or $receipt.suite -cne $suite -or $receipt.gateway -cne $gatewayRevision -or
+        $receipt.guest -cne $usedGuest -or $receipt.passed -ne $expected.Count -or $receipt.skipped -ne 0) {
         throw 'The standard-user result receipt is incomplete.'
     }
 } catch {
@@ -348,5 +372,10 @@ if ($failure -or $cleanupFailure) {
     [Console]::Error.WriteLine('[windows-standard-user] FAILED (exit 1)')
     exit 1
 }
-'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.' |
+$summary = if ($GitOnly) {
+    'Passed Windows 11 ARM64 standard-user Git diagnostic: 1 test, zero skips; same-owner original snapshot and private staged control; exact account and unloaded profile removed.'
+} else {
+    'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.'
+}
+$summary |
     Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append

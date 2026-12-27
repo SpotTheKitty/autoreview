@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user]
+        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user, standard-user-git]
 
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
+                (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
                 (inputs.suite == 'standard-user' && '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
@@ -35,19 +36,30 @@ jobs:
           architecture: arm64
           package-manager-cache: false
       - name: Activate the package manager declared by the Gateway
-        if: inputs.suite != 'standard-user'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
         uses: ./.github/actions/setup-pnpm-store-cache
         with:
           node-version: 24.24.0
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
-        if: inputs.suite != 'standard-user'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
         run: pnpm install --frozen-lockfile
       - name: Build the Gateway used by the reviewer
         if: inputs.suite == 'gateway'
         # The nested CLI consumes the distribution's runtime. Its TypeScript
         # declarations are qualified separately by the Gateway's package CI.
         run: pnpm build:runtime
+      - name: Prepare the public standard-user Rust toolchain
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Public, job-local tools are readable without exposing runner profiles.
+          $env:RUSTUP_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/rustup'
+          $env:CARGO_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/cargo'
+          "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
+          "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+          rustup toolchain install stable --profile minimal --target aarch64-pc-windows-msvc --no-self-update
       - name: Check out the reviewed Rust guest
         if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,14 +75,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $env:AUTOREVIEW_BUILD_REVISION = git rev-parse HEAD
-          if ('${{ inputs.suite }}' -eq 'standard-user') {
-            # Public, job-local tools are readable without exposing runner profiles.
-            $env:RUSTUP_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/rustup'
-            $env:CARGO_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/cargo'
-            "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
-            "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
-            rustup toolchain install stable --profile minimal --target aarch64-pc-windows-msvc --no-self-update
-          } else {
+          if ('${{ inputs.suite }}' -ne 'standard-user') {
             rustup update stable --no-self-update
           }
           cargo +stable build --locked --release --target aarch64-pc-windows-msvc
@@ -105,7 +110,7 @@ jobs:
           $compiler.DirectoryName >> $env:GITHUB_PATH
           "QUALIFIED_RUSTC=$($compiler.FullName)" >> $env:GITHUB_ENV
       - name: Check out the standard-user qualification driver
-        if: inputs.suite == 'standard-user'
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -123,8 +128,18 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
             -Rustc $env:QUALIFIED_RUSTC
+      - name: Diagnose Git as the standard Windows user
+        if: inputs.suite == 'standard-user-git'
+        timeout-minutes: 28
+        shell: pwsh
+        run: |
+          & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
+            -GitOnly -Gateway $env:GITHUB_WORKSPACE `
+            -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
+            -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
+            -Rustc $env:QUALIFIED_RUSTC
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
@@ -182,7 +197,7 @@ jobs:
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
-        if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user') }}
+        if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
