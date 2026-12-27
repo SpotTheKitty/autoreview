@@ -29,7 +29,7 @@ pub struct BranchCapture<'a> {
 pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     stream_guest: bool,
     include_home: Option<PathBuf>,
     pub path: OsString,
@@ -52,8 +52,8 @@ fn read_command<T>(
     consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut child = cmd.args(args).stdout(Stdio::piped()).spawn()?;
-    // Only the Windows stream guest pipes stderr, for its HEAD ownership
-    // check. Read concurrently so a full diagnostic pipe cannot stall stdout.
+    // Only the Windows stream guest pipes repository identity diagnostics.
+    // Read concurrently so a full diagnostic pipe cannot stall stdout.
     #[cfg(any(windows, test))]
     let diagnostic = if let Some(stderr) = child.stderr.take() {
         let (send, category) = std::sync::mpsc::sync_channel(1);
@@ -346,7 +346,7 @@ impl Repository {
         let mut repo = Self {
             root,
             git,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             stream_guest: false,
             path,
             include_home: None,
@@ -541,8 +541,13 @@ impl Repository {
         consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut cmd = self.git_command();
-        #[cfg(windows)]
-        if self.stream_guest && args == ["symbolic-ref", "-q", "HEAD"] {
+        #[cfg(any(windows, test))]
+        if self.stream_guest
+            && matches!(
+                args,
+                ["symbolic-ref", "-q", "HEAD"] | ["rev-parse", "--show-toplevel"]
+            )
+        {
             cmd.stderr(Stdio::piped());
         }
         if let Some(home) = home {
@@ -771,7 +776,7 @@ impl Repository {
         let nested = Self {
             root,
             git: self.git.clone(),
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             stream_guest: self.stream_guest,
             include_home: self.include_home.clone(),
             path: self.path.clone(),
@@ -1436,6 +1441,57 @@ mod tests {
             assert_eq!(error.contains("git symbolic-ref failed"), !diagnose);
             assert!(!error.contains("private-fixture-path"));
             assert!(!error.contains("safe.directory"));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_checks_ownership_when_entering_an_initialized_submodule() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("parent");
+        let submodule = parent.join("private-fixture-path");
+        std::fs::create_dir_all(&submodule)?;
+        let mut repo = Repository::from_root(&parent, &[])?;
+        for cwd in [&parent, &submodule] {
+            assert!(
+                repo.git_command()
+                    .current_dir(cwd)
+                    .args(["init", "--quiet", "--template=", "-b", "main"])
+                    .status()?
+                    .success()
+            );
+        }
+
+        // Force real Git to evaluate foreign ownership for the nested checkout
+        // only, without changing file owners or the test process's environment.
+        symlink(&repo.git, temp.path().join("real-git"))?;
+        let shim = temp.path().join("fixture-git");
+        std::fs::write(
+            &shim,
+            concat!(
+                "#!/bin/sh\n",
+                "case \"$PWD\" in */private-fixture-path) export GIT_TEST_ASSUME_DIFFERENT_OWNER=1;; esac\n",
+                "exec \"${0%/*}/real-git\" \"$@\"\n",
+            ),
+        )?;
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))?;
+        repo.git = shim;
+        for diagnose in [false, true] {
+            repo.stream_guest = diagnose;
+            assert!(repo.head_state()?.contains("refs/heads/main"));
+            let Err(error) = repo.nested_link("private-fixture-path") else {
+                panic!("Git accepted the foreign-owned submodule");
+            };
+            let message = error.to_string();
+            assert_eq!(
+                message.contains("Git refused repository ownership"),
+                diagnose
+            );
+            assert_eq!(message.contains("git rev-parse failed"), !diagnose);
+            assert!(!message.contains("private-fixture-path"));
         }
         Ok(())
     }
