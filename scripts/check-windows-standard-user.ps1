@@ -118,21 +118,22 @@ if ($Child) {
             }
             $report = Join-Path $root 'sdk-path.json'
             & $Node (Join-Path $PSScriptRoot 'check-windows-mxc-sdk-path.mjs') `
-                --sdk-root $SdkRoot --temp-parent $temporary --report $report
+                --sdk-root $SdkRoot --temp-parent $temporary --report $report `
+                --powershell (Join-Path $PSHOME 'pwsh.exe')
             if ($LASTEXITCODE -ne 0) { throw "SDK path diagnostic exited $LASTEXITCODE." }
             Assert-Owned $report $ExpectedSid
             if ((Get-Item -LiteralPath $report).Length -gt 16KB) { throw 'Unexpectedly large SDK diagnostic report.' }
             $probe = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-            if ($probe.schema -cne 'mxc-sdk-path-v1' -or $probe.sdkVersion -cne '0.9.0' -or
+            if ($probe.schema -cne 'mxc-sdk-path-v2' -or $probe.sdkVersion -cne '0.9.0' -or
                 $probe.node -cne '24.24.0' -or $probe.arch -cne 'arm64' -or !$probe.sameFile -or
-                $probe.disposition -cnotin @('namespace-restores-readiness', 'ordinary-deep-ready')) {
+                $probe.compactDisposition -cne 'compact-layout-ready') {
                 throw 'The SDK path diagnostic did not establish a resolved same-file control.'
             }
             @{
                 sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
                 passed = 0; skipped = 0; probe = $probe
             } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'result.json')
-            Write-Output "Completed SDK path diagnostic: $($probe.disposition)."
+            Write-Output "Completed SDK path diagnostic: $($probe.compactDisposition)."
             exit 0
         }
         $env:OPENCLAW_E2E_MXC = '1'
@@ -402,8 +403,8 @@ try {
         $receipt.guest -cne $usedGuest -or $receipt.passed -ne $expected.Count -or $receipt.skipped -ne 0) {
         throw 'The standard-user result receipt is incomplete.'
     }
-    if ($SdkPathProbe -and ($receipt.probe.schema -cne 'mxc-sdk-path-v1' -or
-        $receipt.probe.disposition -cnotin @('namespace-restores-readiness', 'ordinary-deep-ready'))) {
+    if ($SdkPathProbe -and ($receipt.probe.schema -cne 'mxc-sdk-path-v2' -or
+        $receipt.probe.compactDisposition -cne 'compact-layout-ready')) {
         throw 'The SDK path diagnostic receipt is incomplete.'
     }
 } catch {
