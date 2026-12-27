@@ -25,7 +25,7 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
-                ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '734c8e4474cfd474c358061522263f81662bc17b') ||
+                ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -49,7 +49,7 @@ jobs:
         if: inputs.suite == 'gateway'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 8a39c24e41aa5754a224f625a0ec71c647ba8433
+          ref: 68ce2d1c66c67c1590aac78b09bde9f7c9201733
           path: .qualification/autoreview
           persist-credentials: false
       - name: Build and verify the external Windows skill
@@ -127,46 +127,20 @@ jobs:
             'git-runtime' {
               $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
               $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
-              $expected = @('qualifies the isolated Auto Review Git command inside Windows MXC')
+              $expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
             }
             default { throw 'Unknown Windows guest contract.' }
           }
-          function Test-GuestContract([string]$report) {
-            pnpm test:live --no-quiet -- @testPaths --reporter=verbose --reporter=json "--outputFile=$report"
-            $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-            $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
-            if ($result.numTotalTests -ne $expected.Count -or $result.numPassedTests -ne $expected.Count -or
-                $cases.Count -ne $expected.Count -or @($cases | Where-Object { $_.status -cne 'passed' }).Count -gt 0) {
-              throw 'Every selected Windows guest test must run and pass.'
-            }
-            foreach ($title in $expected) {
-              if ($cases.title -cnotcontains $title) { throw "Missing Windows guest assertion: $title" }
-            }
-          }
           $report = Join-Path $env:RUNNER_TEMP 'mxc-transport.json'
-          try {
-            Test-GuestContract $report
-          } catch {
-            $originalError = $_
-            if ($env:MXC_TEST_SUITE -ne 'gateway' -or !(Test-Path -LiteralPath $report)) { throw }
-            $failed = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-            $messages = $failed.testResults.assertionResults.failureMessages -join ' '
-            if ($messages -notmatch 'git symbolic-ref failed \(exit code: 0xc0000142\)') { throw }
-            # Compare the two entry points from the runner's own Git installation.
-            # Keep the default result authoritative even if the diagnostic passes.
-            $wrapper = Get-Item -LiteralPath (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
-            $execPath = Get-Item -LiteralPath (& $wrapper.FullName --exec-path)
-            $nativeGit = Get-Item -LiteralPath (Join-Path $execPath.Parent.Parent.FullName 'bin/git.exe')
-            if ($nativeGit.Directory.Parent.Parent.FullName -ne $wrapper.Directory.Parent.FullName -or
-                (& $nativeGit.FullName --version) -cne (& $wrapper.FullName --version)) {
-              throw 'The native Git executable must belong to the same installed distribution.'
-            }
-            "::group::Diagnostic run with the native executable from the installed Git distribution"
-            $env:PATH = "$($nativeGit.DirectoryName);$env:PATH"
-            Test-GuestContract (Join-Path $env:RUNNER_TEMP 'mxc-native-git.json')
-            "::endgroup::"
-            "Default Git failed to start. The native Git entry point passed the full Gateway fixture." >> $env:GITHUB_STEP_SUMMARY
-            throw $originalError
+          pnpm test:live --no-quiet -- @testPaths --reporter=verbose --reporter=json "--outputFile=$report"
+          $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+          $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
+          if ($result.numTotalTests -ne $expected.Count -or $result.numPassedTests -ne $expected.Count -or
+              $cases.Count -ne $expected.Count -or @($cases | Where-Object { $_.status -cne 'passed' }).Count -gt 0) {
+            throw 'Every selected Windows guest test must run and pass.'
+          }
+          foreach ($title in $expected) {
+            if ($cases.title -cnotcontains $title) { throw "Missing Windows guest assertion: $title" }
           }
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
