@@ -177,7 +177,7 @@ pub fn run(flags: &[String]) -> io::Result<u8> {
             &signal,
             &mut io::sink(),
             Some((&mut terminal, &output)),
-            || Repository::open(&std::env::current_dir()?),
+            || Repository::open_stream_guest(&std::env::current_dir()?),
         )
     })();
     terminal.code = result.unwrap_or_else(|error| {
