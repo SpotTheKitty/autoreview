@@ -25,7 +25,13 @@ function Assert-Owned([string]$Path, [string]$Sid) {
 
 function Get-AccountProcesses([string]$Sid) {
     foreach ($item in Get-CimInstance Win32_Process) {
-        $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
+        try {
+            $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
+        } catch {
+            $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($item.ProcessId)"
+            if (!$current -or $current.CreationDate -ne $item.CreationDate) { continue }
+            throw
+        }
         if ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $Sid) { $item }
     }
 }
@@ -253,9 +259,33 @@ try {
             # Parent exit does not prove descendant settlement. This fresh SID is
             # exclusive to this job; inspect and settle its remaining processes.
             foreach ($remaining in @(Get-AccountProcesses $sid)) {
-                $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($remaining.ProcessId)"
-                if ($current -and (Invoke-CimMethod -InputObject $current -MethodName GetOwnerSid).Sid -ceq $sid) {
-                    Stop-Process -Id $current.ProcessId -Force
+                $held = $null
+                try {
+                    try {
+                        $held = [System.Diagnostics.Process]::GetProcessById($remaining.ProcessId)
+                        $null = $held.Handle
+                    } catch {
+                        $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($remaining.ProcessId)"
+                        if (!$current -or $current.CreationDate -ne $remaining.CreationDate) { continue }
+                        throw
+                    }
+                    $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($remaining.ProcessId)"
+                    if ($held.HasExited -or !$current -or $current.CreationDate -ne $remaining.CreationDate) { continue }
+                    try {
+                        $owner = Invoke-CimMethod -InputObject $current -MethodName GetOwnerSid
+                    } catch {
+                        if ($held.HasExited) { continue }
+                        throw
+                    }
+                    if ($held.HasExited) { continue }
+                    if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $sid) {
+                        throw 'A remaining process no longer has the verified test identity.'
+                    }
+                    # Kill reuses this held handle, so PID reuse cannot redirect
+                    # termination to an unrelated successor after the SID check.
+                    $held.Kill()
+                } finally {
+                    if ($held) { $held.Dispose() }
                 }
             }
             $deadline = (Get-Date).AddSeconds(20)
