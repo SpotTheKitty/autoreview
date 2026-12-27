@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
+        options: [command, duplex, protected-skill, components, components-c, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
 
 permissions:
   contents: read
@@ -27,6 +27,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
+                (inputs.suite == 'components-c' && 'f775f38e5cde4d4e44d7bbb3a95c368b1c914c32') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
                 (inputs.suite == 'standard-user' && '4c10150e8097c024163d7545d5e087b7bb79f80e') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
@@ -134,7 +135,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
-        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components'
+        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -186,7 +187,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
@@ -244,8 +245,8 @@ jobs:
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify native Windows standalone process components
-        if: inputs.suite == 'protected-skill' || inputs.suite == 'components'
-        timeout-minutes: 10
+        if: inputs.suite == 'protected-skill' || inputs.suite == 'components' || inputs.suite == 'components-c'
+        timeout-minutes: ${{ inputs.suite == 'components-c' && 28 || 10 }}
         shell: pwsh
         env:
           OPENCLAW_VITEST_RUNTIME: node
@@ -259,6 +260,7 @@ jobs:
               (node -p process.arch) -ne 'arm64') {
             throw 'Native Windows 11 ARM64 and ARM64 Node are required.'
           }
+          $changedC = '${{ inputs.suite }}' -eq 'components-c'
           $testPaths = @('src/cli/agent-exec-process.real.test.ts', 'src/process/respawn-child-runner.process.test.ts')
           $required = @("settles a naturally exited command's unref'd child and preserves ordinary exit codes")
           $required += @('entry', 'launcher') | ForEach-Object {
@@ -283,21 +285,36 @@ jobs:
               $posixOnly += "$owner launcher gives $command its own shutdown interval"
             }
           }
-          $report = Join-Path $env:RUNNER_TEMP 'mxc-windows-components.json'
+          if ($changedC) {
+            $testPaths += 'src/commands/agent-exec-sandbox-interrupt.windows.e2e.test.ts'
+            $required += @(
+              'renders one machine failure when a real child closes before accepting the command',
+              'waits for slow sandbox disposal after attached Ctrl+C on Windows'
+            )
+            $posixOnly += "retires the admitted worker's private group after its supervisor is lost"
+          }
+          $expectedPassed = if ($changedC) { 15 } else { 13 }
+          $expectedSkipped = if ($changedC) { 11 } else { 10 }
+          $expectedTotal = $expectedPassed + $expectedSkipped
+          $expectedFiles = if ($changedC) { 3 } else { 2 }
+          $reportName = if ($changedC) { 'mxc-windows-components-c.json' } else { 'mxc-windows-components.json' }
+          $report = Join-Path $env:RUNNER_TEMP $reportName
           if (Test-Path -LiteralPath $report) { throw 'Component report must be fresh.' }
+          # The C case's canonical E2E preparation builds its real CLI once,
+          # before workers start. Keep that preparation outside the 180s case.
           pnpm test @testPaths -- --reporter=verbose --reporter=json "--outputFile=$report"
           if ($LASTEXITCODE -ne 0) { throw 'Windows component tests failed.' }
           if ((Get-Item -LiteralPath $report).Length -gt 2MB) { throw 'Unexpectedly large component report.' }
           $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
           $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
           $expectedTitles = @($required) + @($posixOnly)
-          if ($required.Count -ne 13 -or $posixOnly.Count -ne 10 -or !$result.success -or
-              @($expectedTitles | Sort-Object -Unique).Count -ne 23 -or
-              $result.numTotalTests -ne 23 -or $result.numPassedTests -ne 13 -or
-              $result.numPendingTests -ne 10 -or $result.numFailedTests -ne 0 -or $result.numTodoTests -ne 0 -or
-              $result.testResults.Count -ne 2 -or $cases.Count -ne 23 -or
+          if ($required.Count -ne $expectedPassed -or $posixOnly.Count -ne $expectedSkipped -or !$result.success -or
+              @($expectedTitles | Sort-Object -Unique).Count -ne $expectedTotal -or
+              $result.numTotalTests -ne $expectedTotal -or $result.numPassedTests -ne $expectedPassed -or
+              $result.numPendingTests -ne $expectedSkipped -or $result.numFailedTests -ne 0 -or $result.numTodoTests -ne 0 -or
+              $result.testResults.Count -ne $expectedFiles -or $cases.Count -ne $expectedTotal -or
               @($result.testResults | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
-            throw 'Expected all 13 Windows cases and only 10 declared POSIX skips.'
+            throw "Expected all $expectedPassed Windows cases and only $expectedSkipped declared POSIX skips."
           }
           foreach ($target in $testPaths) {
             if (@($result.testResults | Where-Object { $_.name.Replace('\', '/').EndsWith("/$target") }).Count -ne 1) {
@@ -312,13 +329,15 @@ jobs:
             }
           }
           # The real cases assert native 0/1/2/143 outcomes and both cancellation
-          # bridges' 130/null status plus drained output; skips are POSIX-only.
+          # bridges' 130/null status plus drained output; C also requires natural
+          # Ctrl+C exit after slow disposal in its own ConPTY. Skips are POSIX-only.
+          $schema = if ($changedC) { 'windows-cli-components-c-v1' } else { 'windows-cli-components-v1' }
           $receipt = @{
-            schema = 'windows-cli-components-v1'; host = (git rev-parse HEAD)
-            passed = 13; posixSkipped = 10; passedTitles = $required; posixSkippedTitles = $posixOnly
+            schema = $schema; host = (git rev-parse HEAD)
+            passed = $expectedPassed; posixSkipped = $expectedSkipped; passedTitles = $required; posixSkippedTitles = $posixOnly
           } | ConvertTo-Json -Depth 3 -Compress
           Write-Output "[windows-cli-components] $receipt"
-          'Passed native Windows CLI components: 13 cases; 10 explicitly named POSIX-only skips.' >> $env:GITHUB_STEP_SUMMARY
+          "Passed native Windows CLI components: $expectedPassed cases; $expectedSkipped explicitly named POSIX-only skips." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
         if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git') }}
         shell: pwsh
