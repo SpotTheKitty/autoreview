@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/openclaw
-          ref: ${{ inputs.suite == 'duplex' && '1ad42f0858f940a4390f5c100ffe85d5db6e985b' || '3feec85dd6958c545b555ceb6499612c1353b964' }}
+          ref: ${{ inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2' || '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -64,20 +64,21 @@ jobs:
           }
           switch ($env:MXC_TEST_SUITE) {
             'command' {
-              $test = 'test/e2e/mxc-plugin-command.live.test.ts'
+              $testPaths = @('test/e2e/mxc-plugin-command.live.test.ts')
               $expected = @('delivers literal arguments and stdin through the Windows MXC plugin command')
             }
             'duplex' {
-              $test = 'test/e2e/mxc-duplex.live.test.ts'
+              $testPaths = @('test/e2e/mxc-plugin-command.live.test.ts', 'test/e2e/mxc-duplex.live.test.ts')
               $expected = @('complete', 'disconnect', 'cancel') | ForEach-Object {
                 "$_ while the headless guest is waiting for a reply"
               }
+              $expected += 'delivers literal arguments and stdin through the Windows MXC plugin command'
             }
             default { throw 'Unknown Windows guest contract.' }
           }
           $report = Join-Path $env:RUNNER_TEMP 'mxc-transport.json'
           # Emit the same assertion to the job log and the machine-readable gate.
-          pnpm test:live --no-quiet -- $test --reporter=verbose --reporter=json "--outputFile=$report"
+          pnpm test:live --no-quiet -- @testPaths --reporter=verbose --reporter=json "--outputFile=$report"
           $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
           $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
           if ($result.numTotalTests -ne $expected.Count -or $result.numPassedTests -ne $expected.Count -or
