@@ -53,6 +53,18 @@ if ($Child) {
         if ($loaded.Count -ne 1 -or !$loaded[0].Loaded -or $loaded[0].LocalPath -ine $targetProfile) {
             throw 'Loaded profile does not match the exact test SID.'
         }
+        # The hosted image publishes these cache locations in Machine scope.
+        # Check their provenance, then remove them before admitting project code.
+        foreach ($name in @('RUNNER_TOOL_CACHE', 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE')) {
+            $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if ($null -eq $value) { continue }
+            $machine = [Environment]::GetEnvironmentVariable($name, 'Machine')
+            if ([string]::IsNullOrEmpty($machine) -or $value -cne $machine) {
+                throw 'Public runner metadata does not match its machine-scoped value.'
+            }
+            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            Write-Output "Removed verified public machine metadata: $name."
+        }
         if (@(Get-ChildItem Env: | Where-Object {
             $_.Name -match '^(GITHUB_|ACTIONS_|RUNNER_|GH_TOKEN$|GITHUB_TOKEN$|OPENAI_API_KEY$|FLEET_)'
         }).Count -ne 0) { throw 'Runner or credential environment reached the standard account.' }
@@ -309,6 +321,7 @@ try {
                 @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").Count -ne 0) {
                 throw 'The exact test account/profile remains after native cleanup.'
             }
+            Write-Output 'Removed the exact ephemeral account and unloaded profile; no matching identity remains.'
         }
     } catch { $cleanupFailure = $_ }
     foreach ($capture in @($stdoutTask, $stderrTask)) {
