@@ -15,6 +15,9 @@ pub(crate) use compressed::binary_paths;
 mod tabular;
 #[path = "text_blob.rs"]
 mod text_blob;
+#[cfg(any(windows, test))]
+#[path = "windows_guest_git.rs"]
+mod windows_guest_git;
 
 pub struct BranchCapture<'a> {
     pub signal: &'a std::sync::atomic::AtomicUsize,
@@ -261,6 +264,22 @@ pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Resul
 }
 
 impl Repository {
+    pub fn open_stream_guest(cwd: &Path) -> io::Result<Self> {
+        let repo = Self::open(cwd)?;
+        #[cfg(windows)]
+        {
+            let mut repo = repo;
+            repo.git = windows_guest_git::resolve(
+                &repo.git,
+                &repo.root,
+                env::var_os("AUTOREVIEW_GIT").is_some(),
+            )?;
+            Ok(repo)
+        }
+        #[cfg(not(windows))]
+        Ok(repo)
+    }
+
     pub fn open(cwd: &Path) -> io::Result<Self> {
         let cwd = cwd.canonicalize()?;
         let root = cwd

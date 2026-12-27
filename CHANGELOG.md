@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Windows stream guests select the native Git runtime from the Git for Windows installation on `PATH` and honor an explicit `AUTOREVIEW_GIT`.
+
 * Add a caller-bound review transport over stdin and stdout on Windows, macOS and Linux. The guest can review frozen changes across multiple passes in one process.
 
 * Add a manual Windows 11 ARM64 qualification for Gateway argument and response delivery through MXC.
