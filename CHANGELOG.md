@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Windows stream guests initialize their private index and sparse-checkout repositories using an invocation-owned Git template.
+
 * Windows stream guests capture worktrees and staged changes with a private Git home when the sandbox has no operator profile.
 
 * Windows stream guests select the native Git runtime from the Git for Windows installation on `PATH` and honor an explicit `AUTOREVIEW_GIT`.
