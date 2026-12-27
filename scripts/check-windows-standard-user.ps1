@@ -20,7 +20,7 @@ Set-StrictMode -Version Latest
 $gatewayRevision = if ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } else {
-    'b33dee40b397968911196c2f536f1f346eca3a51'
+    'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
 $suite = if ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
@@ -141,7 +141,54 @@ if ($Child) {
         & $Node $corepack pnpm install --frozen-lockfile
         Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
         if (!$GitOnly) {
-            & $Node $corepack pnpm build:runtime
+            # Use the complete package inventory so developer-only external
+            # plugin copies cannot shadow the managed npm installation.
+            $inventoryScript = @'
+import { listBundledPluginPackArtifacts } from './scripts/lib/bundled-plugin-build-entries.mjs';
+const ids = [...new Set(listBundledPluginPackArtifacts({ env: {} }).map((file) => file.split('/')[2]))].sort();
+if (!ids.length || ids.some((id) => typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(id))) {
+  throw new Error('Expected a nonempty canonical bundled plugin inventory.');
+}
+process.stdout.write(ids.join(','));
+'@
+            $pluginIds = & $Node --input-type=module -e $inventoryScript
+            if ($pluginIds -isnot [string] -or $pluginIds -cnotmatch '^[a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*$') {
+                throw 'Invalid canonical bundled plugin inventory.'
+            }
+            $buildEnvironment = @{
+                OPENCLAW_INTERNAL_DOCKER_BUILD = '1'
+                OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS = $pluginIds
+                OPENCLAW_RUN_NODE_SKIP_DTS_BUILD = '1'
+            }
+            $savedBuildEnvironment = @{}
+            foreach ($name in $buildEnvironment.Keys) {
+                $savedBuildEnvironment[$name] = @{
+                    Present = Test-Path -LiteralPath "Env:$name"
+                    Value = [Environment]::GetEnvironmentVariable($name, 'Process')
+                }
+            }
+            try {
+                foreach ($name in $buildEnvironment.Keys) {
+                    Set-Item -LiteralPath "Env:$name" -Value $buildEnvironment[$name]
+                }
+                Write-Output "Building distribution with $($pluginIds.Split(',').Count) canonical plugin directories."
+                & $Node $corepack pnpm build:docker
+            } finally {
+                # Restore presence separately: PowerShell 7.5+ preserves an
+                # empty variable when the .NET setter receives $null.
+                foreach ($name in $buildEnvironment.Keys) {
+                    $saved = $savedBuildEnvironment[$name]
+                    if ($saved.Present) {
+                        Set-Item -LiteralPath "Env:$name" -Value $saved.Value
+                    } else {
+                        Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+                    }
+                    if ((Test-Path -LiteralPath "Env:$name") -ne $saved.Present -or
+                        ($saved.Present -and [Environment]::GetEnvironmentVariable($name, 'Process') -cne $saved.Value)) {
+                        throw 'Distribution build environment restoration failed.'
+                    }
+                }
+            }
             Assert-Owned (Join-Path $source 'dist') $ExpectedSid
         }
         & $Rustc -vV
