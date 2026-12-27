@@ -34,7 +34,11 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           rustup target add aarch64-pc-windows-msvc
-          rustc -vV
+          # Vitest gives the test a private home. Resolve rustup's compiler
+          # here so the test can compile without reading a user profile.
+          $compiler = Get-Item -LiteralPath (rustup which rustc)
+          & $compiler.FullName -vV
+          $compiler.DirectoryName >> $env:GITHUB_PATH
       - name: Exercise a finite plugin command inside MXC
         shell: pwsh
         env:
