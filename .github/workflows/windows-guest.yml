@@ -46,7 +46,8 @@ jobs:
           }
           $test = 'test/e2e/mxc-plugin-command.live.test.ts'
           $report = Join-Path $env:RUNNER_TEMP 'mxc-transport.json'
-          pnpm test:live --no-quiet -- $test --reporter=json "--outputFile=$report"
+          # Emit the same assertion to the job log and the machine-readable gate.
+          pnpm test:live --no-quiet -- $test --reporter=verbose --reporter=json "--outputFile=$report"
           $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
           $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
           if ($result.numTotalTests -ne 1 -or $result.numPassedTests -ne 1 -or
