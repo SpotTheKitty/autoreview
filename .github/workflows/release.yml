@@ -388,7 +388,7 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with:
           cosign-release: v3.1.7
-      - name: Install the public npm and signed archive selections on this host
+      - name: Verify the signed archive on this host
         shell: bash
         env:
           VERSION: ${{ needs.sign.outputs.version }}
@@ -408,11 +408,8 @@ jobs:
           exe=autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then exe=autoreview.exe; fi
           "./unpacked/$exe" skill verify --dir "$(pwd)/unpacked/skills/autoreview"
-          npm install --no-audit --no-fund --ignore-scripts "@openclaw/autoreview@$VERSION"
-          npm exec --offline --package="@openclaw/autoreview@$VERSION" -- autoreview --build-info > npm-build.json
           "./unpacked/$exe" --build-info > archive-build.json
-          node -e 'const a=require("node:assert/strict");a.deepEqual(require("./npm-build.json"),require("./archive-build.json"));a.equal(require("./npm-build.json").source_revision,process.argv[1])' "$REVISION"
-      - name: Review the public Cargo install and interrupt the published npm launcher
+      - name: Verify public Cargo installs and npm first-use, installed reviews and cancellation
         shell: bash
         env:
           VERSION: ${{ needs.sign.outputs.version }}
@@ -427,6 +424,10 @@ jobs:
             if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
           }
           trap cleanup EXIT
+          node "$source_dir/scripts/check-npm-install.mjs" "$VERSION" archive-build.json "$install_root/first-use"
+          npm install --no-audit --no-fund --ignore-scripts "@openclaw/autoreview@$VERSION"
+          npm exec --offline --package="@openclaw/autoreview@$VERSION" -- autoreview --build-info > npm-build.json
+          node -e 'const a=require("node:assert/strict");a.deepEqual(require("./npm-build.json"),require("./archive-build.json"));a.equal(require("./npm-build.json").source_revision,process.argv[1])' "$REVISION"
           # Only the pinned native Codex distribution is needed for loopback reviews.
           name="@openai/codex-$(node -p 'process.platform+"-"+process.arch')"
           lock="$source_dir/scripts/qualification-packages/package-lock.json"
@@ -447,7 +448,7 @@ jobs:
           source "$source_dir/scripts/prepare-ci-codex.sh"
           node "$source_dir/scripts/release/install-cargo.mjs" release-manifest.json "$REVISION" "$VERSION" \
             "$codex_bin" "$(command -v git)"
-          node "$source_dir/scripts/check-native-review.mjs" --installed-smoke \
+          node "$source_dir/scripts/check-native-review.mjs" --installed-smoke --npm-cache "$install_root/first-use" \
             node_modules/@openclaw/autoreview/autoreview.cjs "$codex_bin" "$(command -v git)"
 
   npm-stable:

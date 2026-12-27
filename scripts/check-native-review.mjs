@@ -55,8 +55,14 @@ const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
 if (smoke || compressedOnly || loginOnly || keyringOnly || replayOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
+let npmCacheRoot;
+if (smoke && input[0] === "--npm-cache") {
+  input.shift();
+  npmCacheRoot = resolve(input.shift());
+}
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
+assert.ok(!npmCacheRoot || npmLauncher, "cached npm review needs the verified wrapper");
 const releases = oracles.map(referenceRelease);
 assert.ok(nativeArg && vendorArg && gitArg, "expected native, Codex and Git binary paths");
 const gitPath=process.platform==="win32" && !existsSync(gitArg) ? gitArg+".exe" : gitArg;
@@ -279,7 +285,7 @@ try {
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.autocrlf","true"]);
   Object.assign(env,{HOME:home,USERPROFILE:home,PATH:bin,CODEX_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture",AUTOREVIEW_UNRELATED_SECRET:"synthetic"});
   const directEntry=npmLauncher ? [process.execPath,native] : [native];
-  let npmEntry;
+  let npmEntry, cachedNpmEntry;
   if (npmLauncher) {
     if (win) {
       copyFileSync(process.execPath,join(bin,"node.exe"));
@@ -290,12 +296,18 @@ try {
     assert.ok(npm[0],"installed npm client required");
     // Select the installed wrapper while keeping the synthetic Git repo as npm exec's working directory.
     npmEntry=[...npm,"--prefix",resolve(dirname(native),"../../.."),"exec","--offline","--","autoreview"];
+    if (npmCacheRoot) {
+      const pkg=JSON.parse(readFileSync(join(dirname(native),"package.json")));
+      // Pin the empty project. TMPDIR can itself live under another npm install.
+      cachedNpmEntry=[...npm,"--prefix",repo,"--cache",join(npmCacheRoot,"cache"),"--userconfig",join(npmCacheRoot,"npmrc"),
+        "exec","--yes","--offline","--ignore-scripts","--package="+pkg.name+"@"+pkg.version,"--","autoreview"];
+    }
   }
   const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo,overrides={},launcher=npmEntry ?? directEntry)=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
     const measured=!smoke && ["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
-    const terminalGroup=Boolean(interrupt && !win && launcher===npmEntry);
+    const terminalGroup=Boolean(interrupt && !win && (launcher===npmEntry || launcher===cachedNpmEntry));
     const entry=[...launcher];
     if (consoleInterrupt) entry.unshift(shim,"interrupt-console",interrupt);
     else if (measured && win) entry.unshift(shim,"measure-native");
@@ -538,7 +550,8 @@ try {
     writeFileSync(join(repo,promptFile),replayInstruction);
     promptArg="--prompt-file="+promptFile;
   }
-  run=await review("findings",["--expect-findings","--no-web-search",promptArg],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
+  const findingArgs=["--expect-findings","--no-web-search",promptArg];
+  run=await review("findings",findingArgs,false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
   if (smoke) {
@@ -546,10 +559,24 @@ try {
     const receipt={installed_entry:true,provider:"loopback",reviews:requests,
       clean:true,findings:"discount.js:3",web_search:{default:"cached",opt_out:"disabled"},python_on_path:false};
     if (npmEntry) {
+      const launchers={launcher:directEntry,npm_exec:npmEntry};
+      if (cachedNpmEntry) {
+        rmSync(jsonPath);
+        rmSync(statusPath);
+        const cached=await review("findings",findingArgs,false,undefined,repo,{},cachedNpmEntry);
+        assert.equal(cached.code,0,cached.diagnostic);
+        assert.equal(cached.status.status,"findings");
+        assert.equal(cached.status.report_produced,true);
+        assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings,[finding]);
+        assert.equal(requests,3,"the cached wrapper must complete its own review");
+        receipt.reviews=requests;
+        receipt.npm_cached_finding="discount.js:3";
+        launchers.npm_cache=cachedNpmEntry;
+      }
       const prior=readFileSync(jsonPath);
       const signals=win ? ["SIGINT","SIGBREAK"] : ["SIGINT","SIGTERM"];
       receipt.interrupts={};
-      for (const [name,launcher] of Object.entries({launcher:directEntry,npm_exec:npmEntry})) {
+      for (const [name,launcher] of Object.entries(launchers)) {
         const exits={};
         for (const signal of signals) {
           rmSync(statusPath,{force:true});
@@ -561,9 +588,9 @@ try {
           assert.equal(interrupted.status.signal_number,nativeExit-128);
           assert.equal(interrupted.status.report_produced,false);
           assert.deepEqual(readFileSync(jsonPath),prior);
-          if (launcher===npmEntry && !win && interrupted.code===null) {
+          if (launcher!==directEntry && !win && interrupted.code===null) {
             assert.equal(interrupted.exitSignal,signal,interrupted.diagnostic);
-          } else if (launcher===npmEntry && win && interrupted.code!==nativeExit) {
+          } else if (launcher!==directEntry && win && interrupted.code!==nativeExit) {
             // npm kills its cmd.exe child on Ctrl+C. Ctrl+Break can terminate npm itself.
             // Require the native interruption above even when npm returns its own exit status.
             assert.equal(interrupted.code,signal==="SIGINT" ? 1 : 0xC000013A,interrupted.diagnostic);

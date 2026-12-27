@@ -109,8 +109,8 @@ try {
   assert.deepEqual(packedHost.libc,process.platform==="linux"?["glibc"]:undefined);
   assert.deepEqual(packedWrapper.optionalDependencies,wrapperManifest.optionalDependencies);
   const consumer = join(work, "consumer");
-  const launcher = await installWrapper({consumer,cache:join(work,"install-cache"),wrapper:packedWrapper,platform:packedHost,
-    artifacts:{wrapper:wrapperTar,platform:platformTar,digest:info.executable_sha256},runDir:work});
+  const {launcher, firstUseRoot} = await installWrapper({consumer,cache:join(work,"install-cache"),wrapper:packedWrapper,platform:packedHost,
+    artifacts:{wrapper:wrapperTar,platform:platformTar,build:info},runDir:work});
   assert.throws(() => execFileSync(process.execPath,[launcher,"--unsupported"],{cwd:consumer,stdio:"ignore"}),e=>e.status===1);
   const installedPlatform=join(consumer,"node_modules","@openclaw","autoreview-"+platform,"package.json");
   const original=readFileSync(installedPlatform);
@@ -154,7 +154,8 @@ try {
   if (vendor && git) {
     const smoke=join(root,"scripts/check-native-review.mjs");
     for (const entry of [installedExe,launcher,join(unpackedSkill,skill.entrypoint)]) {
-      console.log(basename(entry)+": "+exec(process.execPath,[smoke,"--installed-smoke",entry,vendor,git],work).trim());
+      const cacheArgs=entry===launcher ? ["--npm-cache",firstUseRoot] : [];
+      console.log(basename(entry)+": "+exec(process.execPath,[smoke,"--installed-smoke",...cacheArgs,entry,vendor,git],work).trim());
       if(entry===installedExe) console.log(JSON.stringify({canonical_crate_sha256:sha(cratePath),
         source_revision:installedInfo.source_revision,target:installedInfo.target,
         executable_sha256:installedInfo.executable_sha256,skill_verified:true,installed_smoke:true}));
