@@ -248,8 +248,14 @@ fn main() {
             .iter()
             .all(|p| !d.join(p).exists())
     }));
+    if behavior == "clean" {
+        // Exec can advertise cached search even if the root CLI flag is lost.
+        assert!(args.iter().take_while(|a| *a != "exec").any(|a| a == "--search"));
+    }
     if behavior == "access-retry" {
         assert!(args.iter().any(|a| a == "service_tier=\"flex\""));
+        assert!(args.windows(2).any(|pair| pair[0] == "-c" && pair[1] == r#"web_search="disabled""#));
+        assert!(!args.iter().any(|a| a == "--search"));
     }
     if behavior == "auth-terminal" || behavior == "auth-repeated" {
         if behavior == "auth-terminal" {

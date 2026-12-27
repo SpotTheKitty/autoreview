@@ -55,7 +55,6 @@ impl Options {
         let mut codex_config = Vec::new();
         let mut no_codex_fallback = false;
         let mut tools = true;
-        let mut web = true;
         let mut rules = env::var("AUTOREVIEW_CLAUDE_TOOLS").unwrap_or_else(|_| "WebSearch".into());
         let mut opt = Self {
             mode: String::new(),
@@ -70,6 +69,7 @@ impl Options {
                 codex_config: Vec::new(),
                 codex_route: None,
                 codex_auth_fallback: false,
+                web_search: true,
                 stream: env::var_os("AUTOREVIEW_STREAM_ENGINE_OUTPUT").is_some_and(|v| v == "1"),
                 stage_dir: None,
                 claude_rules: vec![],
@@ -161,7 +161,7 @@ impl Options {
                 "--stream-engine-output" => opt.settings.stream = true,
                 "--engine-stage-dir" => opt.settings.stage_dir = Some(nonblank()?.into()),
                 "--no-tools" => tools = false,
-                "--no-web-search" => web = false,
+                "--no-web-search" => opt.settings.web_search = false,
                 "--engine-timeout-seconds" => timeout = Some(nonblank()?),
                 "--max-review-passes" => requested_passes = Some(value()?),
 
@@ -324,7 +324,9 @@ impl Options {
                 let domain = rule
                     .strip_prefix("WebFetch(domain:")
                     .and_then(|r| r.strip_suffix(')'));
-                if !web && matches!(rule.split('(').next(), Some("WebSearch" | "WebFetch")) {
+                if !opt.settings.web_search
+                    && matches!(rule.split('(').next(), Some("WebSearch" | "WebFetch"))
+                {
                     continue;
                 }
                 if rule != "WebSearch"

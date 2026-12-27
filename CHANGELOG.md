@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Restore the released Codex search default for native reviews. `--no-web-search` disables it on every attempt.
+
 * Qualify one canonical source crate on all six platforms and verify exact-version public Cargo installs with isolated configuration and installed reviewer checks before stable promotion.
 
 * Preserve the interrupted review status and previous report when pressing Ctrl+C or Ctrl+Break through the npm launcher on Windows.

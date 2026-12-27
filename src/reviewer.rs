@@ -165,6 +165,7 @@ pub struct Settings {
     pub codex_config: Vec<String>,
     pub codex_route: Option<String>,
     pub codex_auth_fallback: bool,
+    pub web_search: bool,
     pub stream: bool,
     pub stage_dir: Option<PathBuf>,
     pub claude_rules: Vec<String>,
@@ -463,7 +464,7 @@ impl<'a> Runner<'a> {
             .stderr(Stdio::null());
         cmd
     }
-    fn isolation(&self, cmd: &mut Command) {
+    fn isolation(&self, cmd: &mut Command, web_search: bool) {
         let mut access = r#"{":minimal"="read",":workspace_roots"="read""#.to_owned();
         if cfg!(target_os = "macos") {
             for path in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
@@ -483,10 +484,16 @@ impl<'a> Runner<'a> {
             // Codex's core allowlist excludes the reviewer's API credential.
             "shell_environment_policy.inherit=\"core\"",
             "shell_environment_policy.experimental_use_profile=false",
-            "web_search=\"disabled\"",
             "default_permissions=\"autoreview\"",
         ] {
             cmd.args(["-c", value]);
+        }
+        // Match the released helper's root CLI option. The selected Codex
+        // provider and managed policy determine the available search mode.
+        if web_search {
+            cmd.arg("--search");
+        } else {
+            cmd.args(["-c", r#"web_search="disabled""#]);
         }
         cmd.args(["-c", &format!("permissions.autoreview.filesystem={access}")]);
         let quote = |p: &Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
@@ -529,7 +536,7 @@ impl<'a> Runner<'a> {
             return Ok(());
         }
         let mut cmd = self.command();
-        self.isolation(&mut cmd);
+        self.isolation(&mut cmd, false);
         if let Some(login) = &self.codex_login {
             login.configure_status(&mut cmd);
         }
@@ -656,7 +663,7 @@ impl<'a> Runner<'a> {
                 "--permission-profile",
                 "autoreview",
             ]);
-            self.isolation(&mut cmd);
+            self.isolation(&mut cmd, false);
             cmd.arg("-C")
                 .arg(&self.workspace)
                 .arg("--")
@@ -952,7 +959,7 @@ impl<'a> Runner<'a> {
                 serde_json::to_string(&self.settings.thinking).unwrap()
             ),
         ]);
-        self.isolation(&mut cmd);
+        self.isolation(&mut cmd, self.settings.web_search);
         // Exec inherits root config overrides, but the interactive CLI owns
         // --ask-for-approval. Refuse escalation in the actual review thread.
         cmd.args(["-c", r#"approval_policy="never""#]);

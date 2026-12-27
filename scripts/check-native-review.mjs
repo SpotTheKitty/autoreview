@@ -105,6 +105,11 @@ const server=createServer(async(req,res)=>{
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
+    if (smoke && (kind === "clean" || kind === "findings")) {
+      const search = request.tools.find(tool => tool.type === "web_search");
+      if (kind === "clean") assert.equal(search?.external_web_access, false, "expected cached Codex search");
+      else assert.equal(search, undefined, "--no-web-search still advertised search");
+    }
     // A noninteractive POSIX review must be able to run an ordinary read in
     // its private shell. The tool result is the next request's evidence.
     const shellProbe = (kind === "login-file" || kind === "login-namespace-ephemeral-key" || kind.startsWith("os-keyring-")) && process.platform !== "win32";
@@ -296,7 +301,10 @@ try {
     else if (measured && win) entry.unshift(shim,"measure-native");
     else if (measured) entry.unshift("/usr/bin/time",...(process.platform==="darwin"?["-l"]:["-f","native_maxrss_kib=%M"]));
     const [exe,...prefix]=entry;
-    const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model","gpt-6.1-sol"]),
+    // The pinned gpt-5.5 catalog entry uses Responses and advertises hosted
+    // search. Responses Lite models omit hosted tools even with search enabled.
+    const model = smoke ? "gpt-5.5" : "gpt-6.1-sol";
+    const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model",model]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd,env:{...env,...overrides},detached:terminalGroup,stdio:["ignore","pipe","pipe"]});
     active=child;
@@ -413,7 +421,7 @@ try {
   const checkRetryStage = async () => {
     const stage=stageArgs("retry");
     attemptedModels.length=0;
-    const run=await review("access-retry",[...stage,"--codex-speed","flex","--expect-findings"]);
+    const run=await review("access-retry",[...stage,"--codex-speed","flex","--no-web-search","--expect-findings"]);
     assert.deepEqual(attemptedModels,["gpt-6.2-sol","gpt-6.1-sol"],run.diagnostic);
     assert.equal(run.code,0,run.diagnostic);
     assert.equal(run.status.usage.attempts,2);
@@ -530,13 +538,13 @@ try {
     writeFileSync(join(repo,promptFile),replayInstruction);
     promptArg="--prompt-file="+promptFile;
   }
-  run=await review("findings",["--expect-findings",promptArg],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
+  run=await review("findings",["--expect-findings","--no-web-search",promptArg],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
   if (smoke) {
     assert.equal(requests,2);
     const receipt={installed_entry:true,provider:"loopback",reviews:requests,
-      clean:true,findings:"discount.js:3",python_on_path:false};
+      clean:true,findings:"discount.js:3",web_search:{default:"cached",opt_out:"disabled"},python_on_path:false};
     if (npmEntry) {
       const prior=readFileSync(jsonPath);
       const signals=win ? ["SIGINT","SIGBREAK"] : ["SIGINT","SIGTERM"];
