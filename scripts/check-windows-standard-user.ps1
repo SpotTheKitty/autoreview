@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)][string]$Rustc,
     [switch]$Child,
     [string]$ExpectedSid,
-    [string]$RunName
+    [string]$RunName,
+    [string]$SourceSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,14 +41,13 @@ if ($Child) {
         if ($RunName -cnotmatch '^mxc-standard-[a-f0-9]{12}$') { throw 'Invalid run identity.' }
         # LoadUserProfile supplies this environment. Never inherit the runner's
         # profile, authentication variables, or guessed C:\Users path.
-        $profile = [Environment]::GetFolderPath('UserProfile')
-        if (!$profile -or $env:USERPROFILE -ine $profile) { throw 'Target profile was not loaded.' }
-        Assert-Owned $profile $ExpectedSid
+        $targetProfile = [Environment]::GetFolderPath('UserProfile')
+        if (!$targetProfile -or $env:USERPROFILE -ine $targetProfile) { throw 'Target profile was not loaded.' }
         if (@(Get-ChildItem Env: | Where-Object {
             $_.Name -match '^(GITHUB_|ACTIONS_|RUNNER_|GH_TOKEN$|GITHUB_TOKEN$|OPENAI_API_KEY$|FLEET_)'
         }).Count -ne 0) { throw 'Runner or credential environment reached the standard account.' }
 
-        $root = Join-Path $profile $RunName
+        $root = Join-Path $targetProfile $RunName
         New-Item -ItemType Directory -Path $root | Out-Null
         $temporary = Join-Path $root 'temp'
         New-Item -ItemType Directory -Path $temporary | Out-Null
@@ -55,8 +55,11 @@ if ($Child) {
         Assert-Owned $temporary $ExpectedSid
         $env:TEMP = $temporary
         $env:TMP = $temporary
-        $env:HOME = $profile
+        $env:HOME = $targetProfile
+        $bin = Join-Path $root 'bin'
+        New-Item -ItemType Directory -Path $bin | Out-Null
         $env:PATH = @(
+            $bin,
             (Split-Path $Node), (Split-Path $Git), (Split-Path $Rustc), $PSHOME,
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
@@ -67,8 +70,36 @@ if ($Child) {
         $env:OPENCLAW_VITEST_RUNTIME = 'node'
         $env:CI = '1'
         $env:NO_COLOR = '1'
-        Set-Location -LiteralPath $Gateway
-        if ((& $Node -p 'process.arch') -cne 'arm64') { throw 'ARM64 Node is required.' }
+        $archive = Join-Path $Gateway '.qualification/gateway-source.zip'
+        if ($SourceSha256 -cnotmatch '^[a-f0-9]{64}$' -or
+            (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $SourceSha256) {
+            throw 'Pinned Gateway source archive digest mismatch.'
+        }
+        $source = Join-Path $root 'gateway'
+        # ZIP extraction materializes committed symlink blobs as ordinary files,
+        # matching Git for Windows without requiring a symlink privilege.
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $source)
+        Assert-Owned $source $ExpectedSid
+        foreach ($name in @('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $source $name)).Hash -cne
+                (Get-FileHash -LiteralPath (Join-Path $Gateway $name)).Hash) {
+                throw 'Gateway frozen dependency inputs changed during extraction.'
+            }
+        }
+        Set-Location -LiteralPath $source
+        if ((& $Node -p 'process.arch') -cne 'arm64' -or (& $Node --version) -cne 'v24.24.0') {
+            throw 'The pinned ARM64 Node is required.'
+        }
+        $corepack = Join-Path (Split-Path $Node) 'node_modules/corepack/dist/corepack.js'
+        if (!(Test-Path -LiteralPath $corepack -PathType Leaf)) { throw 'Public Corepack entry is missing.' }
+        $env:COREPACK_HOME = Join-Path $root 'corepack'
+        $env:COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
+        $env:PNPM_HOME = $bin
+        & $Node $corepack enable --install-directory $bin
+        & $Node $corepack pnpm install --frozen-lockfile
+        & $Node $corepack pnpm build:runtime
+        Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
+        Assert-Owned (Join-Path $source 'dist') $ExpectedSid
         & $Rustc -vV
         & $Git --version
         $expected = @(
@@ -149,7 +180,10 @@ try {
         }
     }
     if ((& $Git -C $Gateway rev-parse HEAD) -cne $gatewayRevision) { throw 'Gateway source pin mismatch.' }
-    if (!(Test-Path -LiteralPath (Join-Path $Gateway 'dist/entry.js'))) { throw 'Built Gateway is missing.' }
+    $sourceArchive = Join-Path $Gateway '.qualification/gateway-source.zip'
+    $env:GIT_NO_LAZY_FETCH = '1'
+    & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision
+    $SourceSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceArchive).Hash.ToLowerInvariant()
     $RunName = 'mxc-standard-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     $name = 'mxc' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     # The password never leaves process memory and is never a command argument.
@@ -185,19 +219,19 @@ try {
     # Do not access Environment: a null environment makes CreateProcessWithLogonW
     # construct the target user's environment instead of inheriting runner secrets.
     foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
-        '-Child', '-ExpectedSid', $sid, '-RunName', $RunName,
+        '-Child', '-ExpectedSid', $sid, '-RunName', $RunName, '-SourceSha256', $SourceSha256,
         '-Gateway', $Gateway, '-Skill', $Skill, '-Node', $Node, '-Git', $Git, '-Rustc', $Rustc)) {
         $start.ArgumentList.Add($argument)
     }
     $process = [System.Diagnostics.Process]::Start($start)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (!$process.WaitForExit(660000)) { throw 'Standard-user qualification exceeded eleven minutes.' }
+    if (!$process.WaitForExit(1500000)) { throw 'Standard-user qualification exceeded twenty-five minutes.' }
     if ($process.ExitCode -ne 0) { throw "Standard-user qualification exited $($process.ExitCode)." }
     if (@(Get-AccountProcesses $sid).Count -ne 0) { throw 'Standard-user child processes survived the tests.' }
-    $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
-    if ($profile.Count -ne 1) { throw 'The exact test profile is unavailable.' }
-    $receiptPath = Join-Path (Join-Path $profile[0].LocalPath $RunName) 'result.json'
+    $targetProfile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+    if ($targetProfile.Count -ne 1) { throw 'The exact test profile is unavailable.' }
+    $receiptPath = Join-Path (Join-Path $targetProfile[0].LocalPath $RunName) 'result.json'
     Assert-Owned $receiptPath $sid
     $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
     if ($receipt.sid -cne $sid -or $receipt.gateway -cne $gatewayRevision -or
@@ -223,18 +257,18 @@ try {
             $deadline = (Get-Date).AddSeconds(20)
             do {
                 $remaining = @(Get-AccountProcesses $sid)
-                $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
-                if ($remaining.Count -eq 0 -and @($profiles | Where-Object { $_.Loaded }).Count -eq 0) { break }
+                $targetProfiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+                if ($remaining.Count -eq 0 -and @($targetProfiles | Where-Object { $_.Loaded }).Count -eq 0) { break }
                 Start-Sleep -Milliseconds 500
             } while ((Get-Date) -lt $deadline)
-            if ($remaining.Count -ne 0 -or @($profiles | Where-Object { $_.Loaded }).Count -ne 0) {
+            if ($remaining.Count -ne 0 -or @($targetProfiles | Where-Object { $_.Loaded }).Count -ne 0) {
                 throw 'The exact test SID still has processes or a loaded profile; cleanup refused.'
             }
-            foreach ($profile in $profiles) {
-                if ($profile.Special -or $profile.SID -cne $sid) { throw 'Unexpected profile identity.' }
-                $profilePath = $profile.LocalPath
-                $profile | Remove-CimInstance
-                if (Test-Path -LiteralPath $profilePath) { throw 'Native profile removal left files behind.' }
+            foreach ($targetProfile in $targetProfiles) {
+                if ($targetProfile.Special -or $targetProfile.SID -cne $sid) { throw 'Unexpected profile identity.' }
+                $targetProfilePath = $targetProfile.LocalPath
+                $targetProfile | Remove-CimInstance
+                if (Test-Path -LiteralPath $targetProfilePath) { throw 'Native profile removal left files behind.' }
             }
             Remove-LocalUser -SID $account.SID
             if (@(Get-LocalUser | Where-Object { $_.SID.Value -ceq $sid }).Count -ne 0 -or

@@ -34,14 +34,16 @@ jobs:
           architecture: arm64
           package-manager-cache: false
       - name: Activate the package manager declared by the Gateway
+        if: inputs.suite != 'standard-user'
         uses: ./.github/actions/setup-pnpm-store-cache
         with:
           node-version: 24.24.0
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
+        if: inputs.suite != 'standard-user'
         run: pnpm install --frozen-lockfile
       - name: Build the Gateway used by the reviewer
-        if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
+        if: inputs.suite == 'gateway'
         # The nested CLI consumes the distribution's runtime. Its TypeScript
         # declarations are qualified separately by the Gateway's package CI.
         run: pnpm build:runtime
@@ -66,7 +68,7 @@ jobs:
             $env:CARGO_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/cargo'
             "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
             "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
-            rustup toolchain install stable --profile minimal --no-self-update
+            rustup toolchain install stable --profile minimal --target aarch64-pc-windows-msvc --no-self-update
           } else {
             rustup update stable --no-self-update
           }
@@ -112,7 +114,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Exercise the standard-user Windows guest contract
         if: inputs.suite == 'standard-user'
-        timeout-minutes: 14
+        timeout-minutes: 28
         shell: pwsh
         run: |
           & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
