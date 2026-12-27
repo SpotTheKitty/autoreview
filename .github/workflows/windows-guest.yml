@@ -15,7 +15,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/openclaw
-          ref: fdcb447e139f65c511a81e58c26f1bd26681e03d
+          ref: 17a15889d2f3213f092e8e475f5cb35f5c686ade
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -29,6 +29,12 @@ jobs:
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
         run: pnpm install --frozen-lockfile
+      - name: Prepare the Rust console fixture target
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup target add aarch64-pc-windows-msvc
+          rustc -vV
       - name: Exercise a finite plugin command inside MXC
         shell: pwsh
         env:
