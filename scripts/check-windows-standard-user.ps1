@@ -43,6 +43,10 @@ if ($Child) {
         # profile, authentication variables, or guessed C:\Users path.
         $targetProfile = [Environment]::GetFolderPath('UserProfile')
         if (!$targetProfile -or $env:USERPROFILE -ine $targetProfile) { throw 'Target profile was not loaded.' }
+        $loaded = @(Get-CimInstance Win32_UserProfile -Filter "SID='$ExpectedSid'")
+        if ($loaded.Count -ne 1 -or !$loaded[0].Loaded -or $loaded[0].LocalPath -ine $targetProfile) {
+            throw 'Loaded profile does not match the exact test SID.'
+        }
         if (@(Get-ChildItem Env: | Where-Object {
             $_.Name -match '^(GITHUB_|ACTIONS_|RUNNER_|GH_TOKEN$|GITHUB_TOKEN$|OPENAI_API_KEY$|FLEET_)'
         }).Count -ne 0) { throw 'Runner or credential environment reached the standard account.' }
