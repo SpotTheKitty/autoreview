@@ -134,7 +134,8 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut impl Write) -> io
             output.flush()?;
             let flags =
                 ["--mode", "local", "--engine", engine, "--prompt", PROMPT].map(str::to_owned);
-            let code = review::run_with_repository(&flags, signal, output, || Ok(repo.clone()))?;
+            let code =
+                review::run_with_repository(&flags, signal, output, None, || Ok(repo.clone()))?;
             if code != 0 {
                 return Ok(code);
             }

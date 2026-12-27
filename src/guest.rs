@@ -94,31 +94,7 @@ impl Operation {
 }
 
 fn run(path: &Path, flags: &[String], signal: &AtomicUsize) -> io::Result<u8> {
-    // The sandbox caller can select evidence and review settings. The outer
-    // operation owns engine selection, exchange and all output destinations.
-    let mut pairs = flags.chunks_exact(2);
-    if !pairs.remainder().is_empty()
-        || !pairs.all(|pair| {
-            matches!(
-                pair[0].as_str(),
-                "--mode"
-                    | "--commit"
-                    | "--base"
-                    | "--model"
-                    | "--thinking"
-                    | "--max-priority"
-                    | "--engine-timeout-seconds"
-                    | "--max-review-passes"
-                    | "--prompt"
-                    | "--dataset"
-                    | "--prompt-file"
-                    | "--source-context"
-                    | "--source-context-file"
-            )
-        })
-    {
-        return Err(io::Error::other("unsupported guest review argument"));
-    }
+    crate::guest_pass::validate_options(flags)?;
     let op = Operation::create(path)?;
     let mut args = flags.to_vec();
     args.extend(["--engine".into(), "openclaw".into()]);

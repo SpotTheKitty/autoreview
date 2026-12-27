@@ -40,7 +40,11 @@ struct Options {
     status: Option<PathBuf>,
 }
 impl Options {
-    fn parse(args: &[String], output: &mut dyn io::Write) -> io::Result<Option<Self>> {
+    fn parse(
+        args: &[String],
+        output: &mut dyn io::Write,
+        stream_guest: bool,
+    ) -> io::Result<Option<Self>> {
         let mut engine = env::var("AUTOREVIEW_ENGINE").unwrap_or_else(|_| "codex".into());
         let mut mode = "auto";
         let timeout_env = env::var("AUTOREVIEW_ENGINE_TIMEOUT_SECONDS").ok();
@@ -231,7 +235,14 @@ impl Options {
                 return Err(io::Error::other("preflight repository must be owner/repo"));
             }
         }
-        let selected = reviewer::Engine::parse(&engine)?;
+        // The caller-bound stream invokes the host's admitted model. Only a
+        // direct adapter or file handoff needs the engine's platform check.
+        let selected = if stream_guest {
+            engine = "openclaw".into();
+            reviewer::Engine::OpenClaw
+        } else {
+            reviewer::Engine::parse(&engine)?
+        };
         if opt.handoff.is_some()
             && (selected != reviewer::Engine::OpenClaw
                 || opt.dry
@@ -243,7 +254,8 @@ impl Options {
             ));
         }
         opt.settings.engine = selected;
-        if opt.handoff.is_none()
+        if !stream_guest
+            && opt.handoff.is_none()
             && selected == reviewer::Engine::OpenClaw
             && opt.settings.openclaw_config.is_none()
         {
@@ -463,14 +475,15 @@ impl Overrides {
     }
 }
 
-struct Status {
+struct Status<'a> {
     outputs: Outputs,
     engine: reviewer::Engine,
     effective_models: Vec<String>,
+    terminal: Option<&'a mut crate::guest_stream::Terminal>,
 }
-impl Status {
+impl Status<'_> {
     fn write(
-        &self,
+        &mut self,
         label: &str,
         exit: u8,
         failure: Option<&reviewer::Failure>,
@@ -488,9 +501,14 @@ impl Status {
         if !self.effective_models.is_empty() {
             envelope["effective_models"] = json!(self.effective_models);
         }
-        destination::write(self.outputs.status.as_deref(), &envelope)
+        if let Some(terminal) = &mut self.terminal {
+            terminal.status = Some(envelope);
+            Ok(())
+        } else {
+            destination::write(self.outputs.status.as_deref(), &envelope)
+        }
     }
-    fn failed(&self, f: reviewer::Failure, usage: Option<&Value>) -> io::Result<u8> {
+    fn failed(&mut self, f: reviewer::Failure, usage: Option<&Value>) -> io::Result<u8> {
         let (label, exit) = if f.signal > 0 {
             ("interrupted", 128 + f.signal as u8)
         } else {
@@ -561,13 +579,13 @@ enum Backend<'a> {
     Direct(Box<reviewer::Runner<'a>>),
     #[cfg(unix)]
     Guest(crate::handoff::Producer),
+    Stream(crate::guest_stream::Stream<'a>),
 }
 impl<'a> Backend<'a> {
     fn direct(&mut self) -> Option<&mut reviewer::Runner<'a>> {
         match self {
             Self::Direct(r) => Some(r),
-            #[cfg(unix)]
-            Self::Guest(_) => None,
+            _ => None,
         }
     }
     fn preflight(
@@ -578,15 +596,13 @@ impl<'a> Backend<'a> {
     ) -> Result<(), reviewer::Failure> {
         match self {
             Self::Direct(r) => r.preflight(repo, signal, timeout),
-            #[cfg(unix)]
-            Self::Guest(_) => reviewer::interrupted(signal),
+            _ => reviewer::interrupted(signal),
         }
     }
     fn verify_config(&self, repo: &Repository) -> io::Result<()> {
         match self {
             Self::Direct(r) => r.verify_config(repo),
-            #[cfg(unix)]
-            Self::Guest(_) => Ok(()),
+            _ => Ok(()),
         }
     }
     fn run(
@@ -602,18 +618,19 @@ impl<'a> Backend<'a> {
             Self::Direct(r) => r.run(prompt, timeout, signal, usage, models, model),
             #[cfg(unix)]
             Self::Guest(g) => g.run(prompt, signal, models),
+            Self::Stream(g) => g.run(prompt, signal, models),
         }
     }
     fn retire(&mut self) -> io::Result<()> {
         match self {
-            Self::Direct(_) => Ok(()),
+            Self::Direct(_) | Self::Stream(_) => Ok(()),
             #[cfg(unix)]
             Self::Guest(g) => g.retire(),
         }
     }
 }
 pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) -> io::Result<u8> {
-    run_with_repository(args, signal, output, || {
+    run_with_repository(args, signal, output, None, || {
         Repository::open(&env::current_dir()?)
     })
 }
@@ -622,9 +639,15 @@ pub(crate) fn run_with_repository(
     args: &[String],
     signal: &AtomicUsize,
     output: &mut dyn io::Write,
+    guest: Option<(
+        &mut crate::guest_stream::Terminal,
+        &crate::guest_stream::Output,
+    )>,
     open: impl FnOnce() -> io::Result<Repository>,
 ) -> io::Result<u8> {
-    let Some(mut opt) = Options::parse(args, output)? else {
+    let (terminal, stream_output) = guest.unzip();
+    let stream_guest = stream_output.is_some();
+    let Some(mut opt) = Options::parse(args, output, stream_guest)? else {
         return Ok(0);
     };
     let engine = opt.settings.engine;
@@ -693,6 +716,7 @@ pub(crate) fn run_with_repository(
         outputs,
         engine,
         effective_models: Vec::new(),
+        terminal,
     };
     if !opt.dry {
         status.outputs.clear_status()?;
@@ -894,15 +918,26 @@ pub(crate) fn run_with_repository(
         candidate.evidence.len(),
         plan.len()
     );
-    let mut runner = match opt.handoff.as_deref() {
-        None => Backend::Direct(Box::new(reviewer::Runner::new(
+    let mut runner = match (opt.handoff.as_deref(), stream_output) {
+        (None, Some(output)) => {
+            let passes =
+                crate::guest_pass::Passes::admit(&opt.settings, opt.timeout, &mut plan, signal);
+            match passes {
+                Ok(passes) => Backend::Stream(crate::guest_stream::Stream::new(passes, output)?),
+                Err(_) if reviewer::interrupted(signal).is_err() => {
+                    return status.failed(reviewer::interrupted(signal).unwrap_err(), None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        (None, None) => Backend::Direct(Box::new(reviewer::Runner::new(
             &repo,
             Path::new(&opt.bin),
             &opt.settings,
             &candidate.images,
         )?)),
         #[cfg(unix)]
-        Some(root) => match crate::handoff::Producer::start(
+        (Some(root), _) => match crate::handoff::Producer::start(
             root,
             &repo,
             &opt.settings,
@@ -917,7 +952,7 @@ pub(crate) fn run_with_repository(
             Err(e) => return Err(e),
         },
         #[cfg(not(unix))]
-        Some(_) => {
+        (Some(_), _) => {
             return Err(io::Error::other(
                 "native handoff requires POSIX private directory custody",
             ));
@@ -1140,6 +1175,9 @@ pub(crate) fn run_with_repository(
         if let Err(err) = export() {
             eprintln!("preflight export failed: {err}; native review outcome preserved");
         }
+    }
+    if let Some(terminal) = status.terminal {
+        terminal.report = Some(report);
     }
     Ok(exit)
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add a caller-bound review transport over stdin and stdout on Windows, macOS and Linux. The guest can review frozen changes across multiple passes in one process.
+
 * Add a manual Windows 11 ARM64 qualification for Gateway argument and response delivery through MXC.
 
 * Qualify first-time, exact-version npm exec on all six targets, including offline cache reuse and build identity verification before stable promotion.
