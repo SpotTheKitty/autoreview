@@ -24,7 +24,7 @@ jobs:
           repository: openclaw/openclaw
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
-                (inputs.suite == 'protected-skill' && '8df73eeafa0fdeae8616b4a292f39254b81156bf') ||
+                (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
                 (inputs.suite == 'gateway' && '0073e3a52b428dfc600a423032412c990ab2dca3') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
