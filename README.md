@@ -116,6 +116,8 @@ Keep stdin open for the entire review. Each record is one UTF-8 JSON object foll
 
 When Windows `PATH` selects a Git for Windows launcher, the stream guest uses the native `git.exe` named by that installation's package list. Set `AUTOREVIEW_GIT` to an external executable to select a specific Git build. If Git refuses the repository's ownership, run Auto Review as the checkout owner or supply a checkout owned by the guest account.
 
+The Windows stream guest creates an empty Git home under its command's temporary directory. Local and staged reviews use the checkout's Git configuration, attributes and ignore rules. The protocol admits no GitHub CLI identity for PR base discovery. For branch reviews, pass `--base <ref>` to select a base other than the default `origin/main`.
+
 The final stdout record contains `code`, `report` and `status`. A review may finish before requesting a pass. Wait for process exit and require its code to match the terminal record. A missing terminal record, a partial record, or a cancelled or revoked caller cannot publish findings. Cancellation during a blocked write can leave a partial record. Requests are limited to 4,000,000 bytes, responses to 2,000,000 bytes and the terminal record to 8 MiB, excluding LF. The guest writes diagnostics to stderr.
 
 ## Try the native capture

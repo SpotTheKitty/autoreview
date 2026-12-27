@@ -26,12 +26,25 @@ pub struct BranchCapture<'a> {
 }
 
 #[derive(Clone)]
+enum GitHome {
+    Operator(Option<PathBuf>),
+    Guest(std::sync::Arc<tempfile::TempDir>),
+}
+
+impl GitHome {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Operator(path) => path.as_deref(),
+            Self::Guest(dir) => Some(dir.path()),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
-    #[cfg(any(windows, test))]
-    stream_guest: bool,
-    include_home: Option<PathBuf>,
+    home: GitHome,
     pub path: OsString,
 }
 
@@ -299,32 +312,27 @@ pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Resul
 
 impl Repository {
     pub fn open_stream_guest(cwd: &Path) -> io::Result<Self> {
-        let repo = Self::open(cwd)?;
-        #[cfg(windows)]
-        {
-            let mut repo = repo;
-            repo.git = windows_guest_git::resolve(
-                &repo.git,
-                &repo.root,
-                env::var_os("AUTOREVIEW_GIT").is_some(),
-            )?;
-            repo.stream_guest = true;
-            Ok(repo)
-        }
-        #[cfg(not(windows))]
-        Ok(repo)
+        Self::open_at(cwd, cfg!(windows))
     }
 
     pub fn open(cwd: &Path) -> io::Result<Self> {
+        Self::open_at(cwd, false)
+    }
+
+    fn open_at(cwd: &Path, isolated: bool) -> io::Result<Self> {
         let cwd = cwd.canonicalize()?;
         let root = cwd
             .ancestors()
             .find(|p| p.join(".git").exists())
             .ok_or_else(|| io::Error::other("run in a Git working tree"))?;
-        Self::from_root(root, &[])
+        Self::resolve(root, &[], isolated)
     }
 
     pub(crate) fn from_root(root: &Path, exclude: &[PathBuf]) -> io::Result<Self> {
+        Self::resolve(root, exclude, false)
+    }
+
+    fn resolve(root: &Path, exclude: &[PathBuf], isolated: bool) -> io::Result<Self> {
         // Snapshot and external-path checks compare canonical identities. A fixture root
         // can arrive with the shorter DOS spelling used to launch Git on Windows.
         let root = root.canonicalize()?;
@@ -346,17 +354,30 @@ impl Repository {
         let mut repo = Self {
             root,
             git,
-            #[cfg(any(windows, test))]
-            stream_guest: false,
             path,
-            include_home: None,
+            home: GitHome::Operator(None),
         };
+        if isolated {
+            #[cfg(windows)]
+            {
+                repo.git = windows_guest_git::resolve(
+                    &repo.git,
+                    &repo.root,
+                    env::var_os("AUTOREVIEW_GIT").is_some(),
+                )?;
+            }
+            // MXC supplies a writable command temp directory, not an operator
+            // profile. Keep this Git home alive through nested reads and revalidation.
+            let home = tempfile::tempdir_in(crate::spool::temp_root(&repo.root)?)?;
+            repo.home = GitHome::Guest(std::sync::Arc::new(home));
+            return Ok(repo);
+        }
         let home = env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(env::home_dir);
-        repo.include_home = home.filter(|p| repo.require_external(p).is_ok());
-        if let Some(home) = &repo.include_home {
+        repo.home = GitHome::Operator(home.filter(|p| repo.require_external(p).is_ok()));
+        if let Some(home) = repo.home.path() {
             for name in [".config/git/attributes", ".config/git/ignore"] {
                 repo.require_external(&home.join(name))?;
             }
@@ -396,6 +417,10 @@ impl Repository {
     }
 
     pub fn branch_base(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<String> {
+        // An isolated guest has no operator GitHub profile for PR discovery.
+        if matches!(self.home, GitHome::Guest(_)) {
+            return Ok("origin/main".into());
+        }
         let Ok(gh) = executable(Path::new("gh"), &self.path, &self.root) else {
             return Ok("origin/main".into());
         };
@@ -516,7 +541,7 @@ impl Repository {
     pub(crate) fn git_command(&self) -> Command {
         let mut cmd = Command::new(&self.git);
         self.git_environment(&mut cmd);
-        if let Some(home) = &self.include_home {
+        if let Some(home) = self.home.path() {
             // Repository includes and Git's default attributes/ignore use HOME.
             // The original global and system configs stay disabled for diffs.
             cmd.env("HOME", home);
@@ -542,7 +567,7 @@ impl Repository {
     ) -> io::Result<T> {
         let mut cmd = self.git_command();
         #[cfg(any(windows, test))]
-        if self.stream_guest
+        if matches!(self.home, GitHome::Guest(_))
             && matches!(
                 args,
                 ["symbolic-ref", "-q", "HEAD"] | ["rev-parse", "--show-toplevel"]
@@ -588,10 +613,10 @@ impl Repository {
     }
 
     fn config_home(&self) -> io::Result<PathBuf> {
-        let home = self
-            .include_home
-            .clone()
-            .ok_or_else(|| io::Error::other("cannot establish the operator's Git config home"))?;
+        let home =
+            self.home.path().map(Path::to_owned).ok_or_else(|| {
+                io::Error::other("cannot establish the operator's Git config home")
+            })?;
         let xdg = env::var_os("XDG_CONFIG_HOME")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
@@ -606,6 +631,10 @@ impl Repository {
     }
 
     pub(crate) fn autocrlf(&self) -> io::Result<String> {
+        let operator_home = match self.home {
+            GitHome::Operator(_) => Some(self.config_home()?),
+            GitHome::Guest(_) => None,
+        };
         let value = String::from_utf8(self.read_with_home(
             &[
                 "config",
@@ -617,7 +646,7 @@ impl Repository {
                 "core.autocrlf",
             ],
             64,
-            Some(&self.config_home()?),
+            operator_home.as_deref(),
         )?)
         .map_err(io::Error::other)?;
         let value = value.trim_end();
@@ -640,15 +669,13 @@ impl Repository {
         read_command(cmd, args, |input| bounded_metadata(input, limit))
     }
 
-    pub(crate) fn files(
-        &self,
-        cached: bool,
-        limit: usize,
-        index: Option<&Path>,
-    ) -> io::Result<crate::worktree::Files> {
+    fn operator_excludes(&self) -> io::Result<Option<PathBuf>> {
+        if matches!(self.home, GitHome::Guest(_)) {
+            return Ok(None);
+        }
         let home = self
-            .include_home
-            .as_ref()
+            .home
+            .path()
             .ok_or_else(|| io::Error::other("missing operator home for Git excludes"))?;
         self.require_external(&home.join(".gitconfig"))?;
         self.require_external(&home.join(".config/git/config"))?;
@@ -677,12 +704,24 @@ impl Repository {
             home.join(raw)
         };
         self.require_external(&ignore)?;
-        let mut args = Vec::new();
-        let policy;
         if ignore.try_exists()? {
             if !ignore.is_file() {
                 return Err(io::Error::other("invalid global excludes file"));
             }
+            return Ok(Some(ignore));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn files(
+        &self,
+        cached: bool,
+        limit: usize,
+        index: Option<&Path>,
+    ) -> io::Result<crate::worktree::Files> {
+        let mut args = Vec::new();
+        let policy;
+        if let Some(ignore) = self.operator_excludes()? {
             policy = format!(
                 "core.excludesFile={}",
                 ignore
@@ -776,9 +815,7 @@ impl Repository {
         let nested = Self {
             root,
             git: self.git.clone(),
-            #[cfg(any(windows, test))]
-            stream_guest: self.stream_guest,
-            include_home: self.include_home.clone(),
+            home: self.home.clone(),
             path: self.path.clone(),
         };
         let top = nested.read(&["rev-parse", "--show-toplevel"], 32768)?;
@@ -1410,6 +1447,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest_git_home_keeps_repository_policy_and_expires_after_the_last_reader() -> io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("checkout");
+        std::fs::create_dir(&root)?;
+        let repo = Repository::resolve(&root, &[], true)?;
+        let home = repo.home.path().unwrap().to_owned();
+        assert!(!home.canonicalize()?.starts_with(root.canonicalize()?));
+        assert_eq!(std::fs::read_dir(&home)?.count(), 0);
+        let git = |args: &[&str]| -> io::Result<()> {
+            assert!(repo.git_command().args(args).status()?.success());
+            Ok(())
+        };
+        git(&["init", "--quiet", "--template=", "-b", "main"])?;
+        git(&["config", "--local", "core.autocrlf", "input"])?;
+        assert_eq!(repo.autocrlf()?, "input");
+        git(&[
+            "config",
+            "--local",
+            "core.excludesFile",
+            ".git/local-ignore",
+        ])?;
+        std::fs::create_dir_all(root.join(".git/info"))?;
+        for (name, contents) in [
+            (".gitignore", "from-gitignore\n"),
+            (".git/info/exclude", "from-info\n"),
+            (".git/local-ignore", "from-config\n"),
+            ("from-gitignore", "ignored"),
+            ("from-info", "ignored"),
+            ("from-config", "ignored"),
+            ("visible", "reviewed"),
+        ] {
+            std::fs::write(root.join(name), contents)?;
+        }
+        assert_eq!(
+            repo.files(false, 32_768, None)?.paths,
+            b".gitignore\0visible\0"
+        );
+        let nested = root.join("submodule");
+        std::fs::create_dir(&nested)?;
+        assert!(
+            repo.git_command()
+                .current_dir(&nested)
+                .args(["init", "--quiet", "--template="])
+                .status()?
+                .success()
+        );
+        let nested = repo.nested_link("submodule")?.unwrap();
+        assert_eq!(nested.home.path(), Some(home.as_path()));
+        drop(repo);
+        assert!(home.is_dir());
+        drop(nested);
+        assert!(!home.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn windows_guest_diagnostic_preserves_gits_ownership_refusal() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("private-fixture-path");
@@ -1480,7 +1574,9 @@ mod tests {
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))?;
         repo.git = shim;
         for diagnose in [false, true] {
-            repo.stream_guest = diagnose;
+            if diagnose {
+                repo.home = GitHome::Guest(std::sync::Arc::new(tempfile::tempdir_in(temp.path())?));
+            }
             assert!(repo.head_state()?.contains("refs/heads/main"));
             let Err(error) = repo.nested_link("private-fixture-path") else {
                 panic!("Git accepted the foreign-owned submodule");
