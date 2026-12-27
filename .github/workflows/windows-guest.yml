@@ -25,7 +25,7 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
-                (inputs.suite == 'standard-user' && 'df4e5b41b9819e9265599d5711f34aeea7d95092') ||
+                (inputs.suite == 'standard-user' && '7269cf52c3106ed336c6c0d906d78183c72b7501') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false

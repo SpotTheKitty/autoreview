@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
-$gatewayRevision = 'df4e5b41b9819e9265599d5711f34aeea7d95092'
+$gatewayRevision = '7269cf52c3106ed336c6c0d906d78183c72b7501'
 $guestRevision = '68ce2d1c66c67c1590aac78b09bde9f7c9201733'
 
 function Assert-Owned([string]$Path, [string]$Sid) {
@@ -53,6 +53,7 @@ if ($Child) {
         if ($loaded.Count -ne 1 -or !$loaded[0].Loaded -or $loaded[0].LocalPath -ine $targetProfile) {
             throw 'Loaded profile does not match the exact test SID.'
         }
+        Write-Output "Fixture PowerShell $($PSVersionTable.PSVersion), $([System.Runtime.InteropServices.RuntimeInformation]::FrameworkDescription)."
         # The hosted image publishes these cache locations in Machine scope.
         # Check their provenance, then remove them before admitting project code.
         foreach ($name in @('RUNNER_TOOL_CACHE', 'ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE')) {
@@ -62,7 +63,10 @@ if ($Child) {
             if ([string]::IsNullOrEmpty($machine) -or $value -cne $machine) {
                 throw 'Public runner metadata does not match its machine-scoped value.'
             }
-            [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            # PowerShell 7.5+ binds $null to an empty string for this .NET
+            # setter. Delete through Env: and prove the name is absent.
+            Remove-Item -LiteralPath "Env:$name"
+            if (Test-Path -LiteralPath "Env:$name") { throw 'Public machine metadata removal failed.' }
             Write-Output "Removed verified public machine metadata: $name."
         }
         if (@(Get-ChildItem Env: | Where-Object {
