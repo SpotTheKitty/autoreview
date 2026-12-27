@@ -1,0 +1,265 @@
+# Runs only in the disposable windows-11-arm workflow VM. Public runtime inputs
+# stay in the job workspace; the standard account creates every mutable fixture.
+param(
+    [Parameter(Mandatory)][string]$Gateway,
+    [Parameter(Mandatory)][string]$Skill,
+    [Parameter(Mandatory)][string]$Node,
+    [Parameter(Mandatory)][string]$Git,
+    [Parameter(Mandatory)][string]$Rustc,
+    [switch]$Child,
+    [string]$ExpectedSid,
+    [string]$RunName
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+Set-StrictMode -Version Latest
+$gatewayRevision = '096d5b8ba27940bea801b0cb4cd5f2eca9902c58'
+$guestRevision = '68ce2d1c66c67c1590aac78b09bde9f7c9201733'
+
+function Assert-Owned([string]$Path, [string]$Sid) {
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($owner -cne $Sid) { throw "The standard account must own $Path." }
+}
+
+function Get-AccountProcesses([string]$Sid) {
+    foreach ($item in Get-CimInstance Win32_Process) {
+        $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwnerSid
+        if ($owner.ReturnValue -eq 0 -and $owner.Sid -ceq $Sid) { $item }
+    }
+}
+
+if ($Child) {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = [System.Security.Principal.WindowsPrincipal]::new($identity)
+        if ($identity.User.Value -cne $ExpectedSid -or $identity.IsSystem -or
+            $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Expected the fresh non-administrator account token.'
+        }
+        if ($RunName -cnotmatch '^mxc-standard-[a-f0-9]{12}$') { throw 'Invalid run identity.' }
+        # LoadUserProfile supplies this environment. Never inherit the runner's
+        # profile, authentication variables, or guessed C:\Users path.
+        $profile = [Environment]::GetFolderPath('UserProfile')
+        if (!$profile -or $env:USERPROFILE -ine $profile) { throw 'Target profile was not loaded.' }
+        Assert-Owned $profile $ExpectedSid
+        if (@(Get-ChildItem Env: | Where-Object {
+            $_.Name -match '^(GITHUB_|ACTIONS_|RUNNER_|GH_TOKEN$|GITHUB_TOKEN$|OPENAI_API_KEY$|FLEET_)'
+        }).Count -ne 0) { throw 'Runner or credential environment reached the standard account.' }
+
+        $root = Join-Path $profile $RunName
+        New-Item -ItemType Directory -Path $root | Out-Null
+        $temporary = Join-Path $root 'temp'
+        New-Item -ItemType Directory -Path $temporary | Out-Null
+        Assert-Owned $root $ExpectedSid
+        Assert-Owned $temporary $ExpectedSid
+        $env:TEMP = $temporary
+        $env:TMP = $temporary
+        $env:HOME = $profile
+        $env:PATH = @(
+            (Split-Path $Node), (Split-Path $Git), (Split-Path $Rustc), $PSHOME,
+            "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
+        ) -join ';'
+        $env:OPENCLAW_E2E_MXC = '1'
+        $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
+        $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
+        $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
+        $env:OPENCLAW_VITEST_RUNTIME = 'node'
+        $env:CI = '1'
+        $env:NO_COLOR = '1'
+        Set-Location -LiteralPath $Gateway
+        if ((& $Node -p 'process.arch') -cne 'arm64') { throw 'ARM64 Node is required.' }
+        & $Rustc -vV
+        & $Git --version
+        $expected = @(
+            'runs the installed Rust guest through Windows MXC with caller model and cancellation policy',
+            'checks Git ownership for host and guest-created worktrees inside Windows MXC'
+        )
+        $report = Join-Path $root 'vitest.json'
+        $log = Join-Path $root 'vitest.log'
+        & $Node --import ./scripts/tsx.mjs scripts/test-live.mts --no-quiet -- `
+            test/e2e/mxc-autoreview-duplex.live.test.ts test/e2e/mxc-autoreview-git.live.test.ts `
+            --reporter=verbose --reporter=json "--outputFile=$report" 2>&1 |
+            Tee-Object -FilePath $log
+        if ($LASTEXITCODE -ne 0) { throw "Windows live tests exited $LASTEXITCODE." }
+        Assert-Owned $report $ExpectedSid
+        Assert-Owned $log $ExpectedSid
+        $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+        $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
+        if ($result.numTotalTests -ne 2 -or $result.numPassedTests -ne 2 -or
+            $result.numPendingTests -ne 0 -or $result.numTodoTests -ne 0 -or
+            $cases.Count -ne 2 -or @($cases | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
+            throw 'Both standard-user live tests must pass without skips.'
+        }
+        foreach ($title in $expected) {
+            if (@($cases | Where-Object { $_.title -ceq $title }).Count -ne 1) {
+                throw "Missing or duplicate live assertion: $title"
+            }
+        }
+        # The upstream Git test also accepts a safe ownership refusal. This lane
+        # additionally requires the positive same-owner branch and staged control.
+        if ((Get-Item -LiteralPath $log).Length -gt 2MB) { throw 'Unexpectedly large test log.' }
+        $text = Get-Content -Raw -LiteralPath $log
+        foreach ($row in @(
+            'host-source current-user', 'host-gitdir current-user',
+            'guest-source current-user', 'guest-gitdir current-user', 'original-head 0 expected',
+            'guest-private-source current-user', 'guest-private-gitdir current-user',
+            'private-init 0 expected', 'private-head 0 expected', 'private-add 0 expected',
+            'private-index 0 expected', 'private-working-copy 0 expected'
+        )) {
+            if ([regex]::Matches($text, '(?<![a-z-])' + [regex]::Escape($row) + '(?![a-z-])').Count -ne 1) {
+                throw "Missing or duplicate ownership evidence: $row"
+            }
+        }
+        $receipt = @{
+            sid = $ExpectedSid; gateway = $gatewayRevision; guest = $guestRevision
+            passed = 2; skipped = 0; sameOwner = $true; stagedControl = $true
+            callerModel = $true; allowed = $true; denied = $true; revoked = $true; interrupted = $true
+        }
+        $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'result.json')
+        Write-Output 'Standard account passed both MXC tests, staged finding, caller policy, and same-owner Git control.'
+        exit 0
+    } catch {
+        Write-Error $_ -ErrorAction Continue
+        [Console]::Error.WriteLine('[windows-standard-user] FAILED (exit 1)')
+        exit 1
+    }
+}
+
+$account = $null
+$process = $null
+$stdoutTask = $null
+$stderrTask = $null
+$password = $null
+$failure = $null
+$cleanupFailure = $null
+try {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'openclaw/autoreview' -or
+        $env:GITHUB_REF -cne 'refs/heads/main' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+        throw 'This qualification requires the opted-in hosted main-branch workflow.'
+    }
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
+    if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $cpus.Count -eq 0 -or
+        @($cpus | Where-Object { $_ -ne 12 }).Count -ne 0) { throw 'Windows 11 ARM64 is required.' }
+    foreach ($file in @($Node, $Git, $Rustc)) {
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'A public tool input is missing.' }
+        if ($file.StartsWith($env:USERPROFILE + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Public tools must not reside in the runner profile.'
+        }
+    }
+    if ((& $Git -C $Gateway rev-parse HEAD) -cne $gatewayRevision) { throw 'Gateway source pin mismatch.' }
+    if (!(Test-Path -LiteralPath (Join-Path $Gateway 'dist/entry.js'))) { throw 'Built Gateway is missing.' }
+    $RunName = 'mxc-standard-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    $name = 'mxc' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    # The password never leaves process memory and is never a command argument.
+    $password = [System.Security.SecureString]::new()
+    foreach ($character in ('Aa1!' + [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(48))).ToCharArray()) {
+        $password.AppendChar($character)
+    }
+    $password.MakeReadOnly()
+    $account = New-LocalUser -Name $name -Password $password -AccountExpires (Get-Date).AddHours(1) `
+        -Description 'Disposable MXC standard-user qualification'
+    $sid = $account.SID.Value
+    $users = Get-LocalGroup -SID 'S-1-5-32-545'
+    if (@(Get-LocalGroupMember -Group $users | Where-Object { $_.SID.Value -ceq $sid }).Count -eq 0) {
+        Add-LocalGroupMember -Group $users -Member $account
+    }
+    $groups = @(Get-LocalGroup | Where-Object {
+        @(Get-LocalGroupMember -Group $_ | Where-Object { $_.SID.Value -ceq $sid }).Count -gt 0
+    })
+    if ($groups.Count -ne 1 -or $groups[0].SID.Value -cne 'S-1-5-32-545') {
+        throw 'The ephemeral account must belong only to local Users.'
+    }
+
+    $start = [System.Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = Join-Path $PSHOME 'pwsh.exe'
+    $start.WorkingDirectory = $Gateway
+    $start.UserName = $name
+    $start.Domain = $env:COMPUTERNAME
+    $start.Password = $password
+    $start.UseShellExecute = $false
+    $start.LoadUserProfile = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    # Do not access Environment: a null environment makes CreateProcessWithLogonW
+    # construct the target user's environment instead of inheriting runner secrets.
+    foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
+        '-Child', '-ExpectedSid', $sid, '-RunName', $RunName,
+        '-Gateway', $Gateway, '-Skill', $Skill, '-Node', $Node, '-Git', $Git, '-Rustc', $Rustc)) {
+        $start.ArgumentList.Add($argument)
+    }
+    $process = [System.Diagnostics.Process]::Start($start)
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    if (!$process.WaitForExit(660000)) { throw 'Standard-user qualification exceeded eleven minutes.' }
+    if ($process.ExitCode -ne 0) { throw "Standard-user qualification exited $($process.ExitCode)." }
+    if (@(Get-AccountProcesses $sid).Count -ne 0) { throw 'Standard-user child processes survived the tests.' }
+    $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+    if ($profile.Count -ne 1) { throw 'The exact test profile is unavailable.' }
+    $receiptPath = Join-Path (Join-Path $profile[0].LocalPath $RunName) 'result.json'
+    Assert-Owned $receiptPath $sid
+    $receipt = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+    if ($receipt.sid -cne $sid -or $receipt.gateway -cne $gatewayRevision -or
+        $receipt.guest -cne $guestRevision -or $receipt.passed -ne 2 -or $receipt.skipped -ne 0) {
+        throw 'The standard-user result receipt is incomplete.'
+    }
+} catch {
+    $failure = $_
+} finally {
+    try {
+        if ($account) {
+            $sid = $account.SID.Value
+            if ((Get-LocalUser -Name $account.Name).SID.Value -cne $sid) { throw 'Ephemeral account SID changed.' }
+            if ($process -and !$process.HasExited) { $process.Kill($true); $process.WaitForExit(10000) | Out-Null }
+            # Parent exit does not prove descendant settlement. This fresh SID is
+            # exclusive to this job; inspect and settle its remaining processes.
+            foreach ($remaining in @(Get-AccountProcesses $sid)) {
+                $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($remaining.ProcessId)"
+                if ($current -and (Invoke-CimMethod -InputObject $current -MethodName GetOwnerSid).Sid -ceq $sid) {
+                    Stop-Process -Id $current.ProcessId -Force
+                }
+            }
+            $deadline = (Get-Date).AddSeconds(20)
+            do {
+                $remaining = @(Get-AccountProcesses $sid)
+                $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+                if ($remaining.Count -eq 0 -and @($profiles | Where-Object { $_.Loaded }).Count -eq 0) { break }
+                Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            if ($remaining.Count -ne 0 -or @($profiles | Where-Object { $_.Loaded }).Count -ne 0) {
+                throw 'The exact test SID still has processes or a loaded profile; cleanup refused.'
+            }
+            foreach ($profile in $profiles) {
+                if ($profile.Special -or $profile.SID -cne $sid) { throw 'Unexpected profile identity.' }
+                $profilePath = $profile.LocalPath
+                $profile | Remove-CimInstance
+                if (Test-Path -LiteralPath $profilePath) { throw 'Native profile removal left files behind.' }
+            }
+            Remove-LocalUser -SID $account.SID
+            if (@(Get-LocalUser | Where-Object { $_.SID.Value -ceq $sid }).Count -ne 0 -or
+                @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").Count -ne 0) {
+                throw 'The exact test account/profile remains after native cleanup.'
+            }
+        }
+    } catch { $cleanupFailure = $_ }
+    foreach ($capture in @($stdoutTask, $stderrTask)) {
+        if (!$capture) { continue }
+        try {
+            if (!$capture.Wait(5000)) { throw 'A child output pipe remained open after settlement.' }
+            $output = $capture.GetAwaiter().GetResult()
+            if ($output.Length -gt 2MB) { throw 'Unexpectedly large child output.' }
+            Write-Output $output
+        } catch { $cleanupFailure = $_ }
+    }
+    if ($process) { $process.Dispose() }
+    if ($password) { $password.Dispose() }
+}
+if ($failure -or $cleanupFailure) {
+    if ($failure) { Write-Error $failure -ErrorAction Continue }
+    if ($cleanupFailure) { Write-Error "Standard-user cleanup failed: $cleanupFailure" -ErrorAction Continue }
+    [Console]::Error.WriteLine('[windows-standard-user] FAILED (exit 1)')
+    exit 1
+}
+'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.' |
+    Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append

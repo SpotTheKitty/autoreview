@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, gateway, git-runtime]
+        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
-                ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
+                ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime' || inputs.suite == 'standard-user') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -41,26 +41,35 @@ jobs:
       - name: Install frozen Gateway dependencies
         run: pnpm install --frozen-lockfile
       - name: Build the Gateway used by the reviewer
-        if: inputs.suite == 'gateway'
+        if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
         # The nested CLI consumes the distribution's runtime. Its TypeScript
         # declarations are qualified separately by the Gateway's package CI.
         run: pnpm build:runtime
       - name: Check out the reviewed Rust guest
-        if: inputs.suite == 'gateway'
+        if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: 68ce2d1c66c67c1590aac78b09bde9f7c9201733
           path: .qualification/autoreview
           persist-credentials: false
       - name: Build and verify the external Windows skill
-        if: inputs.suite == 'gateway'
+        if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
         working-directory: .qualification/autoreview
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $env:AUTOREVIEW_BUILD_REVISION = git rev-parse HEAD
-          rustup update stable --no-self-update
+          if ('${{ inputs.suite }}' -eq 'standard-user') {
+            # Public, job-local tools are readable without exposing runner profiles.
+            $env:RUSTUP_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/rustup'
+            $env:CARGO_HOME = Join-Path $env:GITHUB_WORKSPACE '.qualification/toolchain/cargo'
+            "RUSTUP_HOME=$env:RUSTUP_HOME" >> $env:GITHUB_ENV
+            "CARGO_HOME=$env:CARGO_HOME" >> $env:GITHUB_ENV
+            rustup toolchain install stable --profile minimal --no-self-update
+          } else {
+            rustup update stable --no-self-update
+          }
           cargo +stable build --locked --release --target aarch64-pc-windows-msvc
           $exe = (Get-Item target/aarch64-pc-windows-msvc/release/autoreview.exe).FullName
           $build = & $exe --build-info | ConvertFrom-Json
@@ -69,7 +78,11 @@ jobs:
               $build.target -cne 'aarch64-pc-windows-msvc' -or $build.executable_sha256 -cne $digest) {
             throw 'Guest build identity mismatch.'
           }
-          $skill = Join-Path $env:RUNNER_TEMP 'exported-autoreview'
+          $skill = if ('${{ inputs.suite }}' -eq 'standard-user') {
+            Join-Path $env:GITHUB_WORKSPACE '.qualification/exported-autoreview'
+          } else {
+            Join-Path $env:RUNNER_TEMP 'exported-autoreview'
+          }
           & $exe skill export --dir $skill
           & $exe skill verify --dir $skill
           if ((& $exe guest verify-stream-v1 $skill) -cne 'autoreview-stdio-v1') {
@@ -81,13 +94,34 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup target add aarch64-pc-windows-msvc
+          rustup target add --toolchain stable aarch64-pc-windows-msvc
           # Vitest gives the test a private home. Resolve rustup's compiler
           # here so the test can compile without reading a user profile.
-          $compiler = Get-Item -LiteralPath (rustup which rustc)
+          $compiler = Get-Item -LiteralPath (rustup which --toolchain stable rustc)
           & $compiler.FullName -vV
           $compiler.DirectoryName >> $env:GITHUB_PATH
+          "QUALIFIED_RUSTC=$($compiler.FullName)" >> $env:GITHUB_ENV
+      - name: Check out the standard-user qualification driver
+        if: inputs.suite == 'standard-user'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .qualification/driver
+          persist-credentials: false
+          sparse-checkout: scripts/check-windows-standard-user.ps1
+          sparse-checkout-cone-mode: false
+      - name: Exercise the standard-user Windows guest contract
+        if: inputs.suite == 'standard-user'
+        timeout-minutes: 14
+        shell: pwsh
+        run: |
+          & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
+            -Gateway $env:GITHUB_WORKSPACE -Skill $env:OPENCLAW_E2E_AUTOREVIEW_SKILL `
+            -Node (Get-Command node.exe -CommandType Application).Source `
+            -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
+            -Rustc $env:QUALIFIED_RUSTC
       - name: Exercise the selected Windows guest contract
+        if: inputs.suite != 'standard-user'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
@@ -145,7 +179,7 @@ jobs:
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
-        if: ${{ !cancelled() && inputs.suite == 'git-runtime' }}
+        if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
