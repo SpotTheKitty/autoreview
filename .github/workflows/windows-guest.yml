@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, gateway]
+        options: [command, duplex, protected-skill, gateway, git-runtime]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
-                (inputs.suite == 'gateway' && 'b9708ba26b492d8d71307bffff76824112d0e334') ||
+                ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '734c8e4474cfd474c358061522263f81662bc17b') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -124,6 +124,11 @@ jobs:
               $testPaths = @('test/e2e/mxc-autoreview-duplex.live.test.ts')
               $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy')
             }
+            'git-runtime' {
+              $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
+              $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
+              $expected = @('qualifies the isolated Auto Review Git command inside Windows MXC')
+            }
             default { throw 'Unknown Windows guest contract.' }
           }
           function Test-GuestContract([string]$report) {
@@ -165,3 +170,21 @@ jobs:
           }
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify the selected Git for Windows installation
+        if: ${{ !cancelled() && inputs.suite == 'git-runtime' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $wrapper = Get-Item -LiteralPath (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
+          $root = $wrapper.Directory.Parent
+          $execPath = Get-Item -LiteralPath (& $wrapper.FullName --exec-path)
+          $abi = $execPath.Parent.Parent
+          $git = Get-Item -LiteralPath (Join-Path $abi.FullName 'bin/git.exe')
+          $packages = @(Get-Content -LiteralPath (Join-Path $root.FullName 'etc/package-versions.txt') |
+            Where-Object { $_ -cmatch '^mingw-w64-[-a-zA-Z0-9_]+-git\s+[-.a-zA-Z0-9_]+$' })
+          if ($packages.Count -ne 1 -or $abi.Parent.FullName -ne $root.FullName -or
+              (& $git.FullName --version) -cne (& $wrapper.FullName --version)) {
+            throw 'Git executable, package receipt and wrapper must belong to one installation.'
+          }
+          "Git installation receipt: $($packages[0]), native directory $($abi.Name)/bin." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
