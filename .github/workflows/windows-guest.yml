@@ -1,0 +1,58 @@
+name: Native Windows guest transport
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mxc:
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main'
+    runs-on: windows-11-arm
+    timeout-minutes: 40
+    steps:
+      - name: Check out the reviewed Gateway and MXC test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: fdcb447e139f65c511a81e58c26f1bd26681e03d
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          architecture: arm64
+          package-manager-cache: false
+      - name: Activate the package manager declared by the Gateway
+        uses: ./.github/actions/setup-pnpm-store-cache
+        with:
+          node-version: 24.24.0
+          cache-mode: "off"
+      - name: Install frozen Gateway dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Exercise a finite plugin command inside MXC
+        shell: pwsh
+        env:
+          OPENCLAW_E2E_MXC: "1"
+          OPENCLAW_VITEST_RUNTIME: node
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or
+              $cpus.Count -eq 0 -or @($cpus | Where-Object { $_ -ne 12 }).Count -gt 0 -or
+              (node -p process.arch) -ne 'arm64') {
+            throw 'Native Windows 11 ARM64 and ARM64 Node are required.'
+          }
+          $test = 'test/e2e/mxc-plugin-command.live.test.ts'
+          $report = Join-Path $env:RUNNER_TEMP 'mxc-transport.json'
+          pnpm test:live --no-quiet -- $test --reporter=json "--outputFile=$report"
+          $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+          $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
+          if ($result.numTotalTests -ne 1 -or $result.numPassedTests -ne 1 -or
+              $cases.Count -ne 1 -or $cases[0].status -ne 'passed' -or
+              $cases[0].title -cne 'delivers literal arguments and stdin through the Windows MXC plugin command') {
+            throw 'The selected Gateway transport test must run and pass.'
+          }
+          $revision = git rev-parse HEAD
+          "Passed Gateway argv and finite stdin on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY

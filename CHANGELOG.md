@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add a manual Windows 11 ARM64 qualification for Gateway argument and response delivery through MXC.
+
 * Qualify first-time, exact-version npm exec on all six targets, including offline cache reuse and build identity verification before stable promotion.
 
 * Restore the released Codex search default for native reviews. `--no-web-search` disables it on every attempt.
