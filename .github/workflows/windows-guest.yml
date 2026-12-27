@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex]
+        options: [command, duplex, protected-skill]
 
 permissions:
   contents: read
@@ -22,7 +22,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/openclaw
-          ref: ${{ inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2' || '3feec85dd6958c545b555ceb6499612c1353b964' }}
+          ref: >-
+            ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
+                (inputs.suite == 'protected-skill' && 'f3f73c6a9a8daa255144ac9b180c72e576c5f919') ||
+                '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -73,6 +76,10 @@ jobs:
                 "$_ while the headless guest is waiting for a reply"
               }
               $expected += 'delivers literal arguments and stdin through the Windows MXC plugin command'
+            }
+            'protected-skill' {
+              $testPaths = @('test/e2e/mxc-protected-skill.live.test.ts')
+              $expected = @('exposes only a protected installed skill through Windows MXC')
             }
             default { throw 'Unknown Windows guest contract.' }
           }
