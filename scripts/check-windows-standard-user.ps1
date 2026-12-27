@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Skill,
     [Parameter(Mandatory, ParameterSetName = 'GitOnly')][switch]$GitOnly,
     [Parameter(Mandatory, ParameterSetName = 'PublicCli')][switch]$PublicCli,
+    [Parameter(Mandatory, ParameterSetName = 'RegistryCapture')][switch]$RegistryCapture,
     [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][switch]$SdkPathProbe,
     [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][string]$SdkRoot,
     [Parameter(Mandatory)][string]$Node,
@@ -27,13 +28,15 @@ $gatewayRevision = if ($SdkPathProbe) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } elseif ($PublicCli) {
     '85b5dee8c686336a1fb9c2aa75441af87fe99f6a'
+} elseif ($RegistryCapture) {
+    '2d4f0b31a0611b1cad9e67593824b4a0639ff942'
 } else {
     'a55c394ee97e46dc62651e86528c7b8e04c7d12d'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
-$full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli
+$full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli -and !$RegistryCapture
 $needsRust = $full -or $GitOnly
-$suite = if ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } else { 'standard-user' }
+$suite = if ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } elseif ($RegistryCapture) { 'standard-user-registry' } else { 'standard-user' }
 $usedGuest = if ($full) { $guestRevision } else { $null }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
 $expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
@@ -45,6 +48,10 @@ if ($SdkPathProbe) { $expected = @() }
 if ($PublicCli) {
     $testPaths = @('src/commands/agent-exec-sandbox-interrupt.windows.live.test.ts')
     $expected = @('waits for slow sandbox disposal after attached Ctrl+C with the public Windows release CLI')
+}
+if ($RegistryCapture) {
+    $testPaths = @('test/e2e/mxc-registry-capture.live.test.ts')
+    $expected = @('retires the managed Windows MXC registry capture')
 }
 
 function Assert-Owned([string]$Path, [string]$Sid) {
@@ -144,7 +151,7 @@ if ($Child) {
             Write-Output "Completed SDK path diagnostic: $($probe.compactDisposition)."
             exit 0
         }
-        if (!$PublicCli) {
+        if ($full -or $GitOnly) {
             $env:OPENCLAW_E2E_MXC = '1'
             $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
         }
@@ -152,6 +159,7 @@ if ($Child) {
             $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
             $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
         }
+        if ($RegistryCapture) { $env:OPENCLAW_E2E_MXC_REGISTRY_CAPTURE = '1' }
         $env:OPENCLAW_VITEST_RUNTIME = 'node'
         $env:CI = '1'
         $env:NO_COLOR = '1'
@@ -183,7 +191,7 @@ if ($Child) {
         & $Node $corepack enable --install-directory $bin
         & $Node $corepack pnpm install --frozen-lockfile
         Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
-        if ($full -or $PublicCli) {
+        if ($full -or $PublicCli -or $RegistryCapture) {
             # Use the complete package inventory so developer-only external
             # plugin copies cannot shadow the managed npm installation.
             $inventoryScript = @'
@@ -203,7 +211,7 @@ process.stdout.write(ids.join(','));
                 OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS = $pluginIds
                 OPENCLAW_RUN_NODE_SKIP_DTS_BUILD = '1'
             }
-            if ($PublicCli) { $buildEnvironment['GIT_COMMIT'] = $gatewayRevision }
+            if ($PublicCli -or $RegistryCapture) { $buildEnvironment['GIT_COMMIT'] = $gatewayRevision }
             $savedBuildEnvironment = @{}
             foreach ($name in $buildEnvironment.Keys) {
                 $savedBuildEnvironment[$name] = @{
@@ -269,6 +277,26 @@ process.stdout.write(ids.join(','));
             if (@($cases | Where-Object { $_.title -ceq $title }).Count -ne 1) {
                 throw "Missing or duplicate live assertion: $title"
             }
+        }
+        if ($RegistryCapture) {
+            if (!$result.success -or $result.numFailedTests -ne 0 -or $result.testResults.Count -ne 1 -or
+                $result.testResults[0].status -cne 'passed' -or
+                !$result.testResults[0].name.Replace('\', '/').EndsWith('/' + $testPaths[0])) {
+                throw 'The exact registry capture live case must pass.'
+            }
+            if ((Get-Item -LiteralPath $log).Length -gt 2MB) { throw 'Unexpectedly large registry test log.' }
+            $markers = [regex]::Matches((Get-Content -Raw -LiteralPath $log), '(?m)^\[mxc-registry\] verified retired journals (\{[^\r\n]*\})\r?$')
+            if ($markers.Count -ne 1) { throw 'Missing or duplicate retired journal receipt.' }
+            $retired = $markers[0].Groups[1].Value | ConvertFrom-Json
+            if (($retired.absent -isnot [int] -and $retired.absent -isnot [long]) -or $retired.absent -lt 1) {
+                throw 'Registry retirement must remove a positively witnessed journal.'
+            }
+            @{
+                sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
+                passed = 1; skipped = 0; registryCapture = $true; absentJournals = $retired.absent
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'result.json')
+            Write-Output 'Standard account passed managed registry activation and retirement with zero skips.'
+            exit 0
         }
         if ($PublicCli) {
             if (!$result.success -or $result.numFailedTests -ne 0 -or $result.testResults.Count -ne 1 -or
@@ -431,6 +459,8 @@ try {
     }
     if ($PublicCli) {
         $start.ArgumentList.Add('-PublicCli')
+    } elseif ($RegistryCapture) {
+        $start.ArgumentList.Add('-RegistryCapture')
     } elseif ($GitOnly) {
         $start.ArgumentList.Add('-GitOnly')
     } elseif ($full) {
@@ -462,6 +492,10 @@ try {
     }
     if ($PublicCli -and ($receipt.publicReleaseCli -cne $true -or $receipt.release.commit -cne $gatewayRevision)) {
         throw 'The public release CLI receipt is incomplete.'
+    }
+    if ($RegistryCapture -and ($receipt.registryCapture -cne $true -or
+        ($receipt.absentJournals -isnot [int] -and $receipt.absentJournals -isnot [long]) -or $receipt.absentJournals -lt 1)) {
+        throw 'The managed registry retirement receipt is incomplete.'
     }
 } catch {
     $failure = $_
@@ -551,6 +585,8 @@ $summary = if ($SdkPathProbe) {
     'Passed Windows 11 ARM64 standard-user Git diagnostic: 1 test, zero skips; same-owner original snapshot and private staged control; exact account and unloaded profile removed.'
 } elseif ($PublicCli) {
     'Passed Windows 11 ARM64 standard-user compiled-source CLI: 1 test, zero skips; attached Ctrl+C and slow disposal; exact account and unloaded profile removed. Installed-package lifecycle remains separate.'
+} elseif ($RegistryCapture) {
+    'Passed Windows 11 ARM64 standard-user managed registry: 1 test, zero skips; physical capture, factory deregistration, zero model calls and witnessed journal retirement; exact account and unloaded profile removed. Full guest qualification remains separate.'
 } else {
     'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.'
 }
