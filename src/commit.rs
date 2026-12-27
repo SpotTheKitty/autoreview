@@ -29,6 +29,8 @@ pub struct BranchCapture<'a> {
 pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
+    #[cfg(windows)]
+    stream_guest: bool,
     include_home: Option<PathBuf>,
     pub path: OsString,
 }
@@ -50,12 +52,44 @@ fn read_command<T>(
     consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut child = cmd.args(args).stdout(Stdio::piped()).spawn()?;
+    // Only the Windows stream guest pipes stderr, for its HEAD ownership
+    // check. Read concurrently so a full diagnostic pipe cannot stall stdout.
+    #[cfg(any(windows, test))]
+    let diagnostic = if let Some(stderr) = child.stderr.take() {
+        let (send, category) = std::sync::mpsc::sync_channel(1);
+        match std::thread::Builder::new().spawn(move || {
+            let _ = send.send(windows_guest_git::ownership_refusal(stderr));
+        }) {
+            Ok(_) => Some(category),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let result = consume(child.stdout.take().unwrap());
     if result.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
     let value = result?;
+    #[cfg(any(windows, test))]
+    // A descendant retaining stderr must not hold a finished, failed
+    // review open. If classification is unavailable, keep Git's exit status.
+    if status.code() == Some(128)
+        && diagnostic.is_some_and(|category| {
+            category
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap_or(false)
+        })
+    {
+        return Err(io::Error::other(
+            "Git refused repository ownership. Run Auto Review as the checkout owner or provide a checkout owned by the Windows guest.",
+        ));
+    }
     if !status.success() {
         return Err(io::Error::other(format!(
             "git {} failed ({status})",
@@ -274,6 +308,7 @@ impl Repository {
                 &repo.root,
                 env::var_os("AUTOREVIEW_GIT").is_some(),
             )?;
+            repo.stream_guest = true;
             Ok(repo)
         }
         #[cfg(not(windows))]
@@ -311,6 +346,8 @@ impl Repository {
         let mut repo = Self {
             root,
             git,
+            #[cfg(windows)]
+            stream_guest: false,
             path,
             include_home: None,
         };
@@ -504,6 +541,10 @@ impl Repository {
         consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut cmd = self.git_command();
+        #[cfg(windows)]
+        if self.stream_guest && args == ["symbolic-ref", "-q", "HEAD"] {
+            cmd.stderr(Stdio::piped());
+        }
         if let Some(home) = home {
             // Only scalar config queries get the caller's config. Git operations
             // that read paths or run diff never receive global commands or drivers.
@@ -730,6 +771,8 @@ impl Repository {
         let nested = Self {
             root,
             git: self.git.clone(),
+            #[cfg(windows)]
+            stream_guest: self.stream_guest,
             include_home: self.include_home.clone(),
             path: self.path.clone(),
         };
@@ -1360,6 +1403,42 @@ pub(crate) fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_guest_diagnostic_preserves_gits_ownership_refusal() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("private-fixture-path");
+        std::fs::create_dir(&root)?;
+        let repo = Repository::from_root(&root, &[])?;
+        let empty_config = temp.path().join("empty-config");
+        std::fs::write(&empty_config, [])?;
+        let setup = repo
+            .git_command()
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .args(["init", "--quiet", "--template=", "-b", "main"])
+            .status()?;
+        assert!(setup.success());
+        for diagnose in [false, true] {
+            let mut git = repo.git_command();
+            // This Git test setting forces its real ownership check even
+            // when the account running the fixture also owns the files.
+            git.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_config);
+            if diagnose {
+                git.stderr(Stdio::piped());
+            }
+            let error = read_command(git, &["symbolic-ref", "-q", "HEAD"], |input| {
+                bounded_metadata(input, 32768)
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(error.contains("Git refused repository ownership"), diagnose);
+            assert_eq!(error.contains("git symbolic-ref failed"), !diagnose);
+            assert!(!error.contains("private-fixture-path"));
+            assert!(!error.contains("safe.directory"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn fixture_root_resolves_regular_files_and_refuses_directory_links() -> io::Result<()> {

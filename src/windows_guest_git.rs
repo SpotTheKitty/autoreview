@@ -79,6 +79,23 @@ fn installed_file(path: &Path, repo: &Path) -> io::Result<PathBuf> {
     Ok(actual)
 }
 
+pub(super) fn ownership_refusal(mut stderr: impl Read) -> bool {
+    // Git's English fatal prefix precedes the repository path. Keep only a
+    // bounded diagnostic and return a category, never the path or Git advice.
+    let mut prefix = Vec::new();
+    let read = stderr.by_ref().take(4096).read_to_end(&mut prefix);
+    // Drain later bytes without retaining or inspecting them. Closing a full
+    // stderr pipe early could change Git's exit code on a long diagnostic.
+    let _ = io::copy(&mut stderr, &mut io::sink());
+    read.is_ok()
+        && prefix
+            .split(|byte| *byte == b'\n')
+            .find(|line| line.starts_with(b"fatal: "))
+            .is_some_and(|line| {
+                line.starts_with(b"fatal: detected dubious ownership in repository at '")
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +104,22 @@ mod tests {
     fn file(path: &Path, contents: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn classifies_only_gits_ownership_error_with_a_bounded_diagnostic() {
+        let actual = b"warning: unrelated\nfatal: detected dubious ownership in repository at 'private path'\n";
+        assert!(ownership_refusal(actual.as_slice()));
+        assert!(!ownership_refusal(
+            b"fatal: bad config containing dubious ownership".as_slice()
+        ));
+        assert!(!ownership_refusal(
+            b"fatal: invalid path\nfatal: detected dubious ownership in repository at 'path'"
+                .as_slice()
+        ));
+        let mut too_late = vec![b'x'; 4096];
+        too_late.extend_from_slice(actual);
+        assert!(!ownership_refusal(too_late.as_slice()));
     }
 
     #[test]
