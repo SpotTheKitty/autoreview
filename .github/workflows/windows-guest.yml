@@ -300,12 +300,52 @@ jobs:
           $reportName = if ($changedC) { 'mxc-windows-components-c.json' } else { 'mxc-windows-components.json' }
           $report = Join-Path $env:RUNNER_TEMP $reportName
           if (Test-Path -LiteralPath $report) { throw 'Component report must be fresh.' }
-          # The C case's canonical E2E preparation builds its real CLI once,
-          # before workers start. Keep that preparation outside the 180s case.
-          pnpm test @testPaths -- --reporter=verbose --reporter=json "--outputFile=$report"
+          $componentPaths = $testPaths
+          if ($changedC) {
+            $e2ePath = 'src/commands/agent-exec-sandbox-interrupt.windows.e2e.test.ts'
+            $e2eTitle = 'waits for slow sandbox disposal after attached Ctrl+C on Windows'
+            $e2eReport = Join-Path $env:RUNNER_TEMP 'mxc-windows-components-c-e2e.json'
+            if (Test-Path -LiteralPath $e2eReport) { throw 'E2E report must be fresh.' }
+            # The unnamed E2E project requires its own native JSON report. Its
+            # canonical preparation builds the real CLI once, before the 180s case.
+            pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport"
+            if ($LASTEXITCODE -ne 0) { throw 'Windows Ctrl+C E2E failed.' }
+            if ((Get-Item -LiteralPath $e2eReport).Length -gt 2MB) { throw 'Unexpectedly large E2E report.' }
+            $e2e = Get-Content -Raw -LiteralPath $e2eReport | ConvertFrom-Json
+            $e2eCases = @($e2e.testResults | ForEach-Object { $_.assertionResults })
+            if (!$e2e.success -or $e2e.numTotalTests -ne 1 -or $e2e.numPassedTests -ne 1 -or
+                $e2e.numPendingTests -ne 0 -or $e2e.numFailedTests -ne 0 -or $e2e.numTodoTests -ne 0 -or
+                $e2e.testResults.Count -ne 1 -or $e2e.testResults[0].status -cne 'passed' -or
+                !$e2e.testResults[0].name.Replace('\', '/').EndsWith("/$e2ePath") -or
+                $e2eCases.Count -ne 1 -or $e2eCases[0].title -cne $e2eTitle -or $e2eCases[0].status -cne 'passed') {
+              throw 'Expected exactly the native Windows Ctrl+C E2E to pass without skips.'
+            }
+            $componentPaths = @($testPaths | Where-Object { $_ -cne $e2ePath })
+          }
+          pnpm test @componentPaths -- --reporter=verbose --reporter=json "--outputFile=$report"
           if ($LASTEXITCODE -ne 0) { throw 'Windows component tests failed.' }
           if ((Get-Item -LiteralPath $report).Length -gt 2MB) { throw 'Unexpectedly large component report.' }
           $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+          if ($changedC) {
+            $componentCases = @($result.testResults | ForEach-Object { $_.assertionResults })
+            if (!$result.success -or $result.numTotalTests -ne 25 -or $result.numPassedTests -ne 14 -or
+                $result.numPendingTests -ne 11 -or $result.numFailedTests -ne 0 -or $result.numTodoTests -ne 0 -or
+                $result.testResults.Count -ne 2 -or $componentCases.Count -ne 25 -or
+                @($componentCases | Where-Object { $_.status -ceq 'passed' }).Count -ne 14 -or
+                @($componentCases | Where-Object { $_.status -ceq 'skipped' }).Count -ne 11 -or
+                @($result.testResults | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
+              throw 'Expected 14 native component passes and 11 declared POSIX skips.'
+            }
+            $result = [pscustomobject]@{
+              success = $true
+              numTotalTests = $result.numTotalTests + $e2e.numTotalTests
+              numPassedTests = $result.numPassedTests + $e2e.numPassedTests
+              numPendingTests = $result.numPendingTests + $e2e.numPendingTests
+              numFailedTests = $result.numFailedTests + $e2e.numFailedTests
+              numTodoTests = $result.numTodoTests + $e2e.numTodoTests
+              testResults = @($result.testResults) + @($e2e.testResults)
+            }
+          }
           $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
           $expectedTitles = @($required) + @($posixOnly)
           if ($required.Count -ne $expectedPassed -or $posixOnly.Count -ne $expectedSkipped -or !$result.success -or
