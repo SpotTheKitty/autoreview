@@ -25,9 +25,9 @@ jobs:
           repository: openclaw/openclaw
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
-                (inputs.suite == 'protected-skill' && '74439adfa915cca3b0fa217e46892164b1653f4c') ||
+                (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
-                (inputs.suite == 'standard-user' && '9728819eae9d5760de6de8cd7ef7cabc4d87d8e1') ||
+                (inputs.suite == 'standard-user' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
@@ -242,6 +242,75 @@ jobs:
           }
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify native Windows standalone process components
+        if: inputs.suite == 'protected-skill'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          OPENCLAW_VITEST_RUNTIME: node
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $testPaths = @('src/cli/agent-exec-process.real.test.ts', 'src/process/respawn-child-runner.process.test.ts')
+          $required = @("settles a naturally exited command's unref'd child and preserves ordinary exit codes")
+          $required += @('entry', 'launcher') | ForEach-Object {
+            "forwards cancellation through the real Windows $_ agent exec respawn"
+          }
+          foreach ($transport in @('preload', 'env')) {
+            foreach ($lifetime in @('complete', 'parent-bound')) {
+              $required += "respawn lifetime preserves $lifetime completion through $transport"
+            }
+            $required += "preserves a bound $transport Node process without IPC"
+          }
+          $required += @('preload', 'env', 'unbound', 'mismatched') | ForEach-Object {
+            "late watcher preserves $_ custody after its real launcher exits"
+          }
+          $posixOnly = @()
+          foreach ($owner in @('entry', 'launcher')) {
+            foreach ($signal in @('true', 'false')) {
+              $posixOnly += "preserves real $owner child-only signal versus numeric completion (signal=$signal)"
+            }
+            $update = if ($owner -eq 'entry') { 'update' } else { '--update' }
+            foreach ($command in @($update, 'agent exec', 'status')) {
+              $posixOnly += "$owner launcher gives $command its own shutdown interval"
+            }
+          }
+          $report = Join-Path $env:RUNNER_TEMP 'mxc-windows-components.json'
+          if (Test-Path -LiteralPath $report) { throw 'Component report must be fresh.' }
+          pnpm test @testPaths -- --reporter=verbose --reporter=json "--outputFile=$report"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows component tests failed.' }
+          if ((Get-Item -LiteralPath $report).Length -gt 2MB) { throw 'Unexpectedly large component report.' }
+          $result = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+          $cases = @($result.testResults | ForEach-Object { $_.assertionResults })
+          $expectedTitles = @($required) + @($posixOnly)
+          if ($required.Count -ne 13 -or $posixOnly.Count -ne 10 -or !$result.success -or
+              @($expectedTitles | Sort-Object -Unique).Count -ne 23 -or
+              $result.numTotalTests -ne 23 -or $result.numPassedTests -ne 13 -or
+              $result.numPendingTests -ne 10 -or $result.numFailedTests -ne 0 -or $result.numTodoTests -ne 0 -or
+              $result.testResults.Count -ne 2 -or $cases.Count -ne 23 -or
+              @($result.testResults | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
+            throw 'Expected all 13 Windows cases and only 10 declared POSIX skips.'
+          }
+          foreach ($target in $testPaths) {
+            if (@($result.testResults | Where-Object { $_.name.Replace('\', '/').EndsWith("/$target") }).Count -ne 1) {
+              throw "Missing exact Windows component file: $target"
+            }
+          }
+          foreach ($title in $expectedTitles) {
+            $matchingCases = @($cases | Where-Object { $_.title -ceq $title })
+            $status = if ($required -ccontains $title) { 'passed' } else { 'skipped' }
+            if ($matchingCases.Count -ne 1 -or $matchingCases[0].status -cne $status) {
+              throw "Unexpected Windows component assertion: $title"
+            }
+          }
+          # The real cases assert native 0/1/2/143 outcomes and both cancellation
+          # bridges' 130/null status plus drained output; skips are POSIX-only.
+          $receipt = @{
+            schema = 'windows-cli-components-v1'; host = (git rev-parse HEAD)
+            passed = 13; posixSkipped = 10; passedTitles = $required; posixSkippedTitles = $posixOnly
+          } | ConvertTo-Json -Depth 3 -Compress
+          Write-Output "[windows-cli-components] $receipt"
+          'Passed native Windows CLI components: 13 cases; 10 explicitly named POSIX-only skips.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
         if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git') }}
         shell: pwsh
