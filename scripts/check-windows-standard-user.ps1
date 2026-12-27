@@ -15,8 +15,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
-$gatewayRevision = '7269cf52c3106ed336c6c0d906d78183c72b7501'
-$guestRevision = '68ce2d1c66c67c1590aac78b09bde9f7c9201733'
+$gatewayRevision = '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2'
+$guestRevision = '52400cc1a2a4376ac8c0b8b9af6cc426bbb6daec'
 
 function Assert-Owned([string]$Path, [string]$Sid) {
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -160,6 +160,8 @@ if ($Child) {
         foreach ($row in @(
             'host-source current-user', 'host-gitdir current-user',
             'guest-source current-user', 'guest-gitdir current-user', 'original-head 0 expected',
+            'original-commit 0 expected', 'original-index 0 expected', 'original-working 0 expected',
+            'guest-git-home current-user',
             'guest-private-source current-user', 'guest-private-gitdir current-user',
             'private-init 0 expected', 'private-head 0 expected', 'private-add 0 expected',
             'private-index 0 expected', 'private-working-copy 0 expected'
