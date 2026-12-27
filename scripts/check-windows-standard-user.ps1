@@ -5,9 +5,12 @@ param(
     [Parameter(Mandatory)][string]$Gateway,
     [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Skill,
     [Parameter(Mandatory, ParameterSetName = 'GitOnly')][switch]$GitOnly,
+    [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][switch]$SdkPathProbe,
+    [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][string]$SdkRoot,
     [Parameter(Mandatory)][string]$Node,
     [Parameter(Mandatory)][string]$Git,
-    [Parameter(Mandatory)][string]$Rustc,
+    [Parameter(Mandatory, ParameterSetName = 'Full')]
+    [Parameter(Mandatory, ParameterSetName = 'GitOnly')][string]$Rustc,
     [switch]$Child,
     [string]$ExpectedSid,
     [string]$RunName,
@@ -17,20 +20,24 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
-$gatewayRevision = if ($GitOnly) {
+$gatewayRevision = if ($SdkPathProbe) {
+    'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
+} elseif ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } else {
     'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
-$suite = if ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
-$usedGuest = if ($GitOnly) { $null } else { $guestRevision }
+$full = !$GitOnly -and !$SdkPathProbe
+$suite = if ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
+$usedGuest = if ($full) { $guestRevision } else { $null }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
 $expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
-if (!$GitOnly) {
+if ($full) {
     $testPaths = @('test/e2e/mxc-autoreview-duplex.live.test.ts') + $testPaths
     $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy') + $expected
 }
+if ($SdkPathProbe) { $expected = @() }
 
 function Assert-Owned([string]$Path, [string]$Sid) {
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -100,12 +107,37 @@ if ($Child) {
         New-Item -ItemType Directory -Path $bin | Out-Null
         $env:PATH = @(
             $bin,
-            (Split-Path $Node), (Split-Path $Git), (Split-Path $Rustc), $PSHOME,
+            (Split-Path $Node), (Split-Path $Git)
+            if (!$SdkPathProbe) { Split-Path $Rustc }
+            $PSHOME,
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
+        if ($SdkPathProbe) {
+            if ((& $Node -p 'process.arch') -cne 'arm64' -or (& $Node --version) -cne 'v24.24.0') {
+                throw 'The pinned ARM64 Node is required.'
+            }
+            $report = Join-Path $root 'sdk-path.json'
+            & $Node (Join-Path $PSScriptRoot 'check-windows-mxc-sdk-path.mjs') `
+                --sdk-root $SdkRoot --temp-parent $temporary --report $report
+            if ($LASTEXITCODE -ne 0) { throw "SDK path diagnostic exited $LASTEXITCODE." }
+            Assert-Owned $report $ExpectedSid
+            if ((Get-Item -LiteralPath $report).Length -gt 16KB) { throw 'Unexpectedly large SDK diagnostic report.' }
+            $probe = Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
+            if ($probe.schema -cne 'mxc-sdk-path-v1' -or $probe.sdkVersion -cne '0.9.0' -or
+                $probe.node -cne '24.24.0' -or $probe.arch -cne 'arm64' -or !$probe.sameFile -or
+                $probe.disposition -cnotin @('namespace-restores-readiness', 'ordinary-deep-ready')) {
+                throw 'The SDK path diagnostic did not establish a resolved same-file control.'
+            }
+            @{
+                sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
+                passed = 0; skipped = 0; probe = $probe
+            } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'result.json')
+            Write-Output "Completed SDK path diagnostic: $($probe.disposition)."
+            exit 0
+        }
         $env:OPENCLAW_E2E_MXC = '1'
         $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
-        if (!$GitOnly) {
+        if ($full) {
             $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
             $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
         }
@@ -140,7 +172,7 @@ if ($Child) {
         & $Node $corepack enable --install-directory $bin
         & $Node $corepack pnpm install --frozen-lockfile
         Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
-        if (!$GitOnly) {
+        if ($full) {
             # Use the complete package inventory so developer-only external
             # plugin copies cannot shadow the managed npm installation.
             $inventoryScript = @'
@@ -227,7 +259,7 @@ process.stdout.write(ids.join(','));
             'private-init 0 expected', 'private-head 0 expected', 'private-add 0 expected',
             'private-index 0 expected', 'private-working-copy 0 expected'
         )
-        if (!$GitOnly) {
+        if ($full) {
             $required += @(
                 'guest-private-bare-source current-user', 'guest-private-bare-gitdir current-user',
                 'private-bare-before 0 empty', 'private-bare-init 0 expected',
@@ -255,7 +287,7 @@ process.stdout.write(ids.join(','));
             sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
             passed = $expected.Count; skipped = 0; sameOwner = $true; stagedControl = $true
         }
-        if (!$GitOnly) {
+        if ($full) {
             foreach ($key in @('callerModel', 'allowed', 'denied', 'revoked', 'interrupted')) {
                 $receipt[$key] = $true
             }
@@ -286,17 +318,21 @@ try {
     $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
     if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $cpus.Count -eq 0 -or
         @($cpus | Where-Object { $_ -ne 12 }).Count -ne 0) { throw 'Windows 11 ARM64 is required.' }
-    foreach ($file in @($Node, $Git, $Rustc)) {
+    $publicInputs = @($Node, $Git)
+    if ($SdkPathProbe) { $publicInputs += Join-Path $SdkRoot 'package.json' } else { $publicInputs += $Rustc }
+    foreach ($file in $publicInputs) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'A public tool input is missing.' }
         if ($file.StartsWith($env:USERPROFILE + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Public tools must not reside in the runner profile.'
         }
     }
     if ((& $Git -C $Gateway rev-parse HEAD) -cne $gatewayRevision) { throw 'Gateway source pin mismatch.' }
-    $sourceArchive = Join-Path $Gateway '.qualification/gateway-source.zip'
-    $env:GIT_NO_LAZY_FETCH = '1'
-    & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision
-    $SourceSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceArchive).Hash.ToLowerInvariant()
+    if (!$SdkPathProbe) {
+        $sourceArchive = Join-Path $Gateway '.qualification/gateway-source.zip'
+        $env:GIT_NO_LAZY_FETCH = '1'
+        & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision
+        $SourceSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceArchive).Hash.ToLowerInvariant()
+    }
     $RunName = 'mxc-standard-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     $name = 'mxc' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     # The password never leaves process memory and is never a command argument.
@@ -332,20 +368,29 @@ try {
     # Do not access Environment: a null environment makes CreateProcessWithLogonW
     # construct the target user's environment instead of inheriting runner secrets.
     foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
-        '-Child', '-ExpectedSid', $sid, '-RunName', $RunName, '-SourceSha256', $SourceSha256,
-        '-Gateway', $Gateway, '-Node', $Node, '-Git', $Git, '-Rustc', $Rustc)) {
+        '-Child', '-ExpectedSid', $sid, '-RunName', $RunName,
+        '-Gateway', $Gateway, '-Node', $Node, '-Git', $Git)) {
         $start.ArgumentList.Add($argument)
+    }
+    if ($SdkPathProbe) {
+        foreach ($argument in @('-SdkPathProbe', '-SdkRoot', $SdkRoot)) { $start.ArgumentList.Add($argument) }
+    } else {
+        foreach ($argument in @('-SourceSha256', $SourceSha256, '-Rustc', $Rustc)) { $start.ArgumentList.Add($argument) }
     }
     if ($GitOnly) {
         $start.ArgumentList.Add('-GitOnly')
-    } else {
+    } elseif ($full) {
         $start.ArgumentList.Add('-Skill')
         $start.ArgumentList.Add($Skill)
     }
     $process = [System.Diagnostics.Process]::Start($start)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (!$process.WaitForExit(1500000)) { throw 'Standard-user qualification exceeded twenty-five minutes.' }
+    if ($SdkPathProbe) {
+        if (!$process.WaitForExit(180000)) { throw 'SDK path diagnostic exceeded three minutes.' }
+    } elseif (!$process.WaitForExit(1500000)) {
+        throw 'Standard-user qualification exceeded twenty-five minutes.'
+    }
     if ($process.ExitCode -ne 0) { throw "Standard-user qualification exited $($process.ExitCode)." }
     if (@(Get-AccountProcesses $sid).Count -ne 0) { throw 'Standard-user child processes survived the tests.' }
     $targetProfile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
@@ -356,6 +401,10 @@ try {
     if ($receipt.sid -cne $sid -or $receipt.suite -cne $suite -or $receipt.gateway -cne $gatewayRevision -or
         $receipt.guest -cne $usedGuest -or $receipt.passed -ne $expected.Count -or $receipt.skipped -ne 0) {
         throw 'The standard-user result receipt is incomplete.'
+    }
+    if ($SdkPathProbe -and ($receipt.probe.schema -cne 'mxc-sdk-path-v1' -or
+        $receipt.probe.disposition -cnotin @('namespace-restores-readiness', 'ordinary-deep-ready'))) {
+        throw 'The SDK path diagnostic receipt is incomplete.'
     }
 } catch {
     $failure = $_
@@ -439,7 +488,9 @@ if ($failure -or $cleanupFailure) {
     [Console]::Error.WriteLine('[windows-standard-user] FAILED (exit 1)')
     exit 1
 }
-$summary = if ($GitOnly) {
+$summary = if ($SdkPathProbe) {
+    'Completed Windows SDK path diagnostic; exact account and unloaded profile removed. This control does not qualify the full guest flow.'
+} elseif ($GitOnly) {
     'Passed Windows 11 ARM64 standard-user Git diagnostic: 1 test, zero skips; same-owner original snapshot and private staged control; exact account and unloaded profile removed.'
 } else {
     'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.'

@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user, standard-user-git]
+        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
 
 permissions:
   contents: read
@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Check out the reviewed Gateway and MXC test
+        if: inputs.suite != 'standard-user-sdk-path'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/openclaw
@@ -30,19 +31,52 @@ jobs:
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
+      - name: Check out the frozen SDK dependency contract
+        if: inputs.suite == 'standard-user-sdk-path'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: f5223077b906a3e4fd1d3c6271069d950a15c8ec
+          persist-credentials: false
+          sparse-checkout: /pnpm-lock.yaml
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.24.0
           architecture: arm64
           package-manager-cache: false
+      - name: Acquire the exact published SDK bytes
+        if: inputs.suite == 'standard-user-sdk-path'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $expected = 'sha512-8Ptp/SlRpTxX7y3AY7JSsLTvOAOO59BNnIZPQ7OElJ3Hfl+nweNnIPYP2tTUNmSCNz/RA7IIQ37u+OJdVfzang=='
+          $pattern = "(?m)^  '@microsoft/mxc-sdk@0\.9\.0':\r?\n    resolution: \{integrity: (?<sri>sha512-[A-Za-z0-9+/=]+)\}"
+          $entries = [regex]::Matches((Get-Content -Raw -LiteralPath pnpm-lock.yaml), $pattern)
+          if ($entries.Count -ne 1 -or $entries[0].Groups['sri'].Value -cne $expected) {
+            throw 'The reviewed SDK integrity does not match the frozen dependency contract.'
+          }
+          $inputRoot = Join-Path $env:GITHUB_WORKSPACE '.qualification/sdk-input'
+          New-Item -ItemType Directory -Path $inputRoot | Out-Null
+          $archive = Join-Path $inputRoot 'mxc-sdk-0.9.0.tgz'
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/@microsoft/mxc-sdk/-/mxc-sdk-0.9.0.tgz' `
+            -OutFile $archive -TimeoutSec 90 -MaximumRedirection 0
+          $digest = [Convert]::ToBase64String([Convert]::FromHexString((Get-FileHash -Algorithm SHA512 -LiteralPath $archive).Hash))
+          if ("sha512-$digest" -cne $expected) { throw 'Published SDK archive integrity mismatch.' }
+          & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $inputRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Verified SDK archive extraction failed.' }
+          Remove-Item -LiteralPath $archive
+          "QUALIFIED_MXC_SDK=$(Join-Path $inputRoot 'package')" >> $env:GITHUB_ENV
       - name: Activate the package manager declared by the Gateway
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
         uses: ./.github/actions/setup-pnpm-store-cache
         with:
           node-version: 24.24.0
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
         run: pnpm install --frozen-lockfile
       - name: Build the Gateway used by the reviewer
         if: inputs.suite == 'gateway'
@@ -99,6 +133,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
+        if: inputs.suite != 'standard-user-sdk-path'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -110,13 +145,15 @@ jobs:
           $compiler.DirectoryName >> $env:GITHUB_PATH
           "QUALIFIED_RUSTC=$($compiler.FullName)" >> $env:GITHUB_ENV
       - name: Check out the standard-user qualification driver
-        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git'
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-sdk-path'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           path: .qualification/driver
           persist-credentials: false
-          sparse-checkout: scripts/check-windows-standard-user.ps1
+          sparse-checkout: |
+            scripts/check-windows-standard-user.ps1
+            scripts/check-windows-mxc-sdk-path.mjs
           sparse-checkout-cone-mode: false
       - name: Exercise the standard-user Windows guest contract
         if: inputs.suite == 'standard-user'
@@ -138,8 +175,17 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
             -Rustc $env:QUALIFIED_RUSTC
+      - name: Probe SDK executable path spellings as the standard user
+        if: inputs.suite == 'standard-user-sdk-path'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
+            -SdkPathProbe -SdkRoot $env:QUALIFIED_MXC_SDK -Gateway $env:GITHUB_WORKSPACE `
+            -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
+            -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
