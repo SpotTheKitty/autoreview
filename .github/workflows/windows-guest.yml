@@ -30,7 +30,7 @@ jobs:
                 (inputs.suite == 'components-c' && 'c8e1489d44043e2c46153152a43bccccc27ba3f0') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
-                (inputs.suite == 'standard-user' && 'bd93e2f1495ad2038b8efc3755b30494318e5e66') ||
+                (inputs.suite == 'standard-user' && 'a55c394ee97e46dc62651e86528c7b8e04c7d12d') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
