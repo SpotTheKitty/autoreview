@@ -108,6 +108,14 @@ autoreview --engine openclaw --mode commit --commit HEAD --model openai/gpt-6.1-
 
 OpenClaw selects the active external config. Supply an absolute `--openclaw-config` to select another one. The reviewer receives evidence on stdin in an empty working directory. Auto Review reads the vendor's effective tool and agent sections, disables tool grants, skills and injected context, and checks the terminal provider and model. The status records the models that actually responded. Changes to the selected config file or its JSON5 includes invalidate the review. Use `--dry-run` to check the config and installed CLI without contacting the provider. Windows retains the released POSIX-only refusal for this route.
 
+### Exchange passes with a caller-bound Gateway
+
+A trusted host can verify an installed guest with `autoreview guest verify-stream-v1 <absolute-skill-directory>`. A successful probe prints `autoreview-stdio-v1`. Launch `autoreview guest stream-v1` in the reviewed repository with the same review options as `guest run`. The host owns model admission, deadlines and cancellation. This command needs Git for source capture.
+
+Keep stdin open for the entire review. Each record is one UTF-8 JSON object followed by LF. A stdout object with `protocol: "autoreview-exec-v1"` is a prepared pass. Check the run ID, ordinal, pass count, prompt length and SHA-256. Return one response on stdin with the matching `run_id`, `pass` and `prompt_sha256`. For a completed invocation, set `status` to `done`, `model` to the admitted `provider/model`, and `output` to the original OpenClaw terminal JSON as a string. Every pass must use that admitted model. For an engine failure, set `status` to `failed` and `output` and `model` to null.
+
+The final stdout record contains `code`, `report` and `status`. A review may finish before requesting a pass. Wait for process exit and require its code to match the terminal record. A missing terminal record, a partial record, or a cancelled or revoked caller cannot publish findings. Cancellation during a blocked write can leave a partial record. Requests are limited to 4,000,000 bytes, responses to 2,000,000 bytes and the terminal record to 8 MiB, excluding LF. The guest writes diagnostics to stderr.
+
 ## Try the native capture
 
 Install Rust and Git, then run from this checkout:

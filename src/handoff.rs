@@ -9,8 +9,7 @@ use std::fs::{File, canonicalize};
 use std::io::{self, Write};
 use std::path::Path;
 
-pub(crate) const REQUEST_LIMIT: u64 = 4_000_000;
-pub(crate) const RESULT_LIMIT: u64 = 2_000_000;
+pub(crate) use crate::guest_pass::{REQUEST_LIMIT, RESULT_LIMIT};
 fn create(dir: &OwnedFd, name: &str) -> io::Result<File> {
     Ok(File::from(openat(
         dir,
@@ -150,9 +149,9 @@ pub fn submit(root: &Path, spool: &Path) -> io::Result<()> {
     result
 }
 
+use crate::guest_pass::Passes;
 use crate::reviewer::{Failure, Settings, interrupted};
 use crate::{commit::Repository, plan::ReviewPlan};
-use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -161,46 +160,8 @@ pub struct Producer {
     dir: OwnedFd,
     lock: File,
     name: String,
-    run_id: String,
-    pass_count: usize,
-    pass: usize,
-    model: Option<String>,
-    thinking: Option<String>,
-    timeout: Option<f64>,
+    passes: Passes,
     retired: bool,
-}
-struct Request<'a> {
-    run_id: &'a str,
-    count: usize,
-    model: Option<&'a str>,
-    thinking: Option<&'a str>,
-    timeout: Option<f64>,
-}
-
-impl Request<'_> {
-    fn encode(&self, number: usize, prompt: &str) -> io::Result<(Vec<u8>, String)> {
-        let check_size = |bytes: usize| -> io::Result<()> {
-            if bytes as u64 > REQUEST_LIMIT {
-                return Err(io::Error::other(format!(
-                    "native handoff request {number}/{} exceeds {REQUEST_LIMIT} bytes; reduce --max-prompt-bytes",
-                    self.count
-                )));
-            }
-            Ok(())
-        };
-        // Escaping only grows the request. Skip hashing and JSON copies when
-        // the raw prompt alone is already too large for the guest transport.
-        check_size(prompt.len())?;
-        let digest = hex::encode(Sha256::digest(prompt.as_bytes()));
-        let encoded = crate::wire::encode(
-            &json!({"protocol":"autoreview-exec-v1","admitted_model":true,
-            "run_id":self.run_id,"pass":number,"passes":self.count,"prompt":prompt,
-            "prompt_bytes":prompt.len(),"prompt_sha256":digest,"model":self.model,"thinking":self.thinking,
-            "engine_timeout_seconds":self.timeout,"timeout_owner":"host","max_result_bytes":RESULT_LIMIT}),
-        );
-        check_size(encoded.len())?;
-        Ok((encoded, digest))
-    }
 }
 impl Producer {
     pub fn start(
@@ -223,28 +184,7 @@ impl Producer {
             .ok_or_else(|| io::Error::other("missing handoff parent"))?;
         let parent = open(path, READ | OFlags::DIRECTORY, Mode::empty())?;
         private_directory(&parent)?;
-        let mut id = [0; 16];
-        getrandom::fill(&mut id)
-            .map_err(|_| io::Error::other("could not allocate a run identity"))?;
-        let run_id = hex::encode(id);
-        let model = (!settings.model.is_empty()).then(|| settings.model.clone());
-        let thinking = (!settings.thinking.is_empty()).then(|| settings.thinking.clone());
-        let timeout = (timeout != Duration::MAX).then_some(timeout.as_secs_f64());
-        let pass_count = plan.len();
-        let request = Request {
-            run_id: &run_id,
-            count: pass_count,
-            model: model.as_deref(),
-            thinking: thinking.as_deref(),
-            timeout,
-        };
-        // Validate every fully escaped envelope before creating an exchange.
-        // An undeliverable later pass must never spend an earlier model call.
-        for i in 0..pass_count {
-            interrupted(signal)
-                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "review interrupted"))?;
-            request.encode(i + 1, &plan.render(i)?)?;
-        }
+        let passes = Passes::admit(settings, timeout, plan, signal)?;
         rustix::fs::mkdirat(&parent, name.as_str(), Mode::RWXU)?;
         let dir = openat(
             &parent,
@@ -259,12 +199,7 @@ impl Producer {
                 dir,
                 lock,
                 name,
-                run_id,
-                model,
-                thinking,
-                timeout,
-                pass_count,
-                pass: 0,
+                passes,
                 retired: false,
             }),
             Err(e) => {
@@ -293,21 +228,13 @@ impl Producer {
     ) -> Result<Vec<u8>, Failure> {
         let invalid = || Failure::new("invalid_report");
         interrupted(signal)?;
-        let pass = self.pass + 1;
-        if pass > self.pass_count || !self.live().unwrap_or(false) {
+        if !self.live().unwrap_or(false) {
             return Err(invalid());
         }
-        let request = Request {
-            run_id: &self.run_id,
-            count: self.pass_count,
-            model: self.model.as_deref(),
-            thinking: self.thinking.as_deref(),
-            timeout: self.timeout,
-        };
-        let (encoded, digest) = request.encode(pass, prompt).map_err(|_| invalid())?;
+        let (encoded, digest) = self.passes.next(prompt)?;
+        let pass = self.passes.pass;
         publish(&self.dir, &format!("{pass}.request.json"), &encoded).map_err(|_| invalid())?;
-        self.pass = pass;
-        eprintln!("native pass ready: {pass}/{}", self.pass_count);
+        eprintln!("native pass ready: {pass}/{}", self.passes.count);
         let ready = loop {
             interrupted(signal)?;
             if !self.live().unwrap_or(false) {
@@ -327,36 +254,10 @@ impl Producer {
         )
         .map_err(|_| invalid())?;
         let ready: Value = serde_json::from_slice(&ready).map_err(|_| invalid())?;
-        if ready != json!({"run_id":self.run_id,"pass":pass,"bytes":raw.len()}) {
+        if ready != json!({"run_id":self.passes.run_id,"pass":pass,"bytes":raw.len()}) {
             return Err(invalid());
         }
-        let result: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        let keys = result.as_object().ok_or_else(invalid)?;
-        if !["run_id", "pass", "prompt_sha256", "status", "output"]
-            .iter()
-            .all(|k| keys.contains_key(*k))
-            || keys.len() != 5 + usize::from(keys.contains_key("model"))
-            || result["run_id"] != self.run_id
-            || result["pass"].as_u64() != Some(pass as u64)
-            || result["prompt_sha256"] != digest
-        {
-            return Err(invalid());
-        }
-        if result["status"] != "done" {
-            return Err(Failure::new("execution_failed"));
-        }
-        let model = match result.get("model") {
-            None => self.model.as_deref().unwrap_or(""),
-            Some(value) => value
-                .as_str()
-                .filter(|v| {
-                    v.split_once('/')
-                        .is_some_and(|(p, m)| !p.trim().is_empty() && !m.trim().is_empty())
-                })
-                .ok_or_else(invalid)?,
-        };
-        let output = result["output"].as_str().ok_or_else(invalid)?;
-        crate::openclaw::completion(output.as_bytes(), model, models).map_err(|_| invalid())
+        self.passes.complete(&raw, &digest, models, false)
     }
     pub fn retire(&mut self) -> io::Result<()> {
         if self.retired {
@@ -390,40 +291,5 @@ impl Drop for Producer {
         if let Err(e) = self.retire() {
             eprintln!("native handoff cleanup failed: {e}");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn admission_counts_the_entire_ascii_escaped_request() {
-        let req = Request {
-            run_id: "test",
-            count: 2,
-            model: None,
-            thinking: None,
-            timeout: None,
-        };
-        let (bytes, _) = req.encode(1, "ordinary 🦊\n").unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains(r#"\ud83e\udd8a\n"#));
-        assert_eq!(
-            serde_json::from_str::<Value>(&text).unwrap()["prompt_bytes"],
-            14
-        );
-        assert!(req.encode(2, &"🦊".repeat(350_000)).is_err());
-        assert!(
-            req.encode(2, &"x".repeat(REQUEST_LIMIT as usize + 1))
-                .is_err()
-        );
-
-        // Both payload lengths have seven decimal digits in prompt_bytes.
-        let sample = "x".repeat(1_000_000);
-        let overhead = req.encode(2, &sample).unwrap().0.len() - sample.len();
-        let mut exact = "x".repeat(REQUEST_LIMIT as usize - overhead);
-        assert_eq!(req.encode(2, &exact).unwrap().0.len() as u64, REQUEST_LIMIT);
-        exact.push('x');
-        assert!(req.encode(2, &exact).is_err());
     }
 }

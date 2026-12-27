@@ -13,6 +13,8 @@ mod evidence;
 mod gitlink;
 #[cfg(unix)]
 mod guest;
+mod guest_pass;
+mod guest_stream;
 #[cfg(unix)]
 mod handoff;
 mod images;
@@ -83,6 +85,8 @@ Capture and reviewer protocols
   autoreview guest verify <installed-skill-directory>
   autoreview guest run <fresh-directory> [review-options]
   autoreview guest request|respond <directory> <pass>
+  autoreview guest verify-stream-v1 <installed-skill-directory>
+  autoreview guest stream-v1 [review-options]
   autoreview decode-result
   autoreview openclaw-completion [--model provider/model]
   autoreview openclaw-policy
@@ -243,16 +247,16 @@ fn main() -> ExitCode {
         reviewer::signals()
             .and_then(|signal| calibration::run(&args[1..], &signal, &mut io::stdout().lock()))
     } else if args.first().is_some_and(|arg| arg == "guest") {
-        #[cfg(unix)]
-        {
-            guest::command(&args[1..])
-        }
-        #[cfg(not(unix))]
-        {
-            Err(io::Error::new(
+        match &args[1..] {
+            [action, flags @ ..] if action == "stream-v1" => guest_stream::run(flags),
+            [action, directory] if action == "verify-stream-v1" => guest_stream::verify(directory),
+            #[cfg(unix)]
+            _ => guest::command(&args[1..]),
+            #[cfg(not(unix))]
+            _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "OpenClaw guest commands require POSIX directory custody",
-            ))
+            )),
         }
     } else if review {
         reviewer::signals().and_then(|signal| review::run(&args, &signal, &mut io::stdout().lock()))
