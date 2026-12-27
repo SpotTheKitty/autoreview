@@ -25,7 +25,7 @@ jobs:
           repository: openclaw/openclaw
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
-                (inputs.suite == 'protected-skill' && '9728819eae9d5760de6de8cd7ef7cabc4d87d8e1') ||
+                (inputs.suite == 'protected-skill' && '74439adfa915cca3b0fa217e46892164b1653f4c') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
                 (inputs.suite == 'standard-user' && '9728819eae9d5760de6de8cd7ef7cabc4d87d8e1') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
