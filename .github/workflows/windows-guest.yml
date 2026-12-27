@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
+        options: [command, duplex, protected-skill, components, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
 
 permissions:
   contents: read
@@ -26,8 +26,9 @@ jobs:
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
+                (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
-                (inputs.suite == 'standard-user' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
+                (inputs.suite == 'standard-user' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
@@ -133,7 +134,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
-        if: inputs.suite != 'standard-user-sdk-path'
+        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -185,7 +186,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
@@ -243,7 +244,7 @@ jobs:
           $revision = git rev-parse HEAD
           "Passed $($env:MXC_TEST_SUITE) with $($expected.Count) assertions on Windows build $($os.BuildNumber), ARM64, OpenClaw $revision." >> $env:GITHUB_STEP_SUMMARY
       - name: Verify native Windows standalone process components
-        if: inputs.suite == 'protected-skill'
+        if: inputs.suite == 'protected-skill' || inputs.suite == 'components'
         timeout-minutes: 10
         shell: pwsh
         env:
@@ -251,6 +252,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or
+              $cpus.Count -eq 0 -or @($cpus | Where-Object { $_ -ne 12 }).Count -gt 0 -or
+              (node -p process.arch) -ne 'arm64') {
+            throw 'Native Windows 11 ARM64 and ARM64 Node are required.'
+          }
           $testPaths = @('src/cli/agent-exec-process.real.test.ts', 'src/process/respawn-child-runner.process.test.ts')
           $required = @("settles a naturally exited command's unref'd child and preserves ordinary exit codes")
           $required += @('entry', 'launcher') | ForEach-Object {
