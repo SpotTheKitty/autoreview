@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
-$gatewayRevision = '096d5b8ba27940bea801b0cb4cd5f2eca9902c58'
+$gatewayRevision = 'df4e5b41b9819e9265599d5711f34aeea7d95092'
 $guestRevision = '68ce2d1c66c67c1590aac78b09bde9f7c9201733'
 
 function Assert-Owned([string]$Path, [string]$Sid) {
