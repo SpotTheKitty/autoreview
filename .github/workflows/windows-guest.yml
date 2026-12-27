@@ -26,7 +26,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'bc979bca58428068afd4462589b05ea4659ea7f6') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
-                (inputs.suite == 'standard-user' && '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2') ||
+                (inputs.suite == 'standard-user' && '98f865431723d0a58c292a5baffdb99bd44b1fbc') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
@@ -64,7 +64,7 @@ jobs:
         if: inputs.suite == 'gateway' || inputs.suite == 'standard-user'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.suite == 'standard-user' && '52400cc1a2a4376ac8c0b8b9af6cc426bbb6daec' || '68ce2d1c66c67c1590aac78b09bde9f7c9201733' }}
+          ref: ${{ inputs.suite == 'standard-user' && '6a408add31464991b80ac0034fdb5a35e63b00a8' || '68ce2d1c66c67c1590aac78b09bde9f7c9201733' }}
           path: .qualification/autoreview
           persist-credentials: false
       - name: Build and verify the external Windows skill

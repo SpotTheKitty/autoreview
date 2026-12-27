@@ -20,9 +20,9 @@ Set-StrictMode -Version Latest
 $gatewayRevision = if ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } else {
-    '7f43465fe136e18b08e3cba3c9277d2e4ddd6db2'
+    '98f865431723d0a58c292a5baffdb99bd44b1fbc'
 }
-$guestRevision = '52400cc1a2a4376ac8c0b8b9af6cc426bbb6daec'
+$guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
 $suite = if ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
 $usedGuest = if ($GitOnly) { $null } else { $guestRevision }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
@@ -171,7 +171,7 @@ if ($Child) {
         # additionally requires the positive same-owner branch and staged control.
         if ((Get-Item -LiteralPath $log).Length -gt 2MB) { throw 'Unexpectedly large test log.' }
         $text = Get-Content -Raw -LiteralPath $log
-        foreach ($row in @(
+        $required = @(
             'host-source current-user', 'host-gitdir current-user',
             'guest-source current-user', 'guest-gitdir current-user', 'original-head 0 expected',
             'original-commit 0 expected', 'original-index 0 expected', 'original-working 0 expected',
@@ -179,7 +179,27 @@ if ($Child) {
             'guest-private-source current-user', 'guest-private-gitdir current-user',
             'private-init 0 expected', 'private-head 0 expected', 'private-add 0 expected',
             'private-index 0 expected', 'private-working-copy 0 expected'
-        )) {
+        )
+        if (!$GitOnly) {
+            $required += @(
+                'guest-private-bare-source current-user', 'guest-private-bare-gitdir current-user',
+                'private-bare-before 0 empty', 'private-bare-init 0 expected',
+                'private-bare-kind 0 expected', 'private-bare-format 0 expected',
+                'private-bare-head 0 expected', 'private-bare-ref-write 0 expected',
+                'private-bare-ref-read 0 expected', 'private-before 0 empty',
+                'private-kind 0 expected', 'private-format 0 expected'
+            )
+            # Observe the empty-template default independently; only the real
+            # template-backed bare/worktree initialization can satisfy this lane.
+            $defaults = [regex]::Matches($text, '(?<![a-z-])empty-init [-0-9]+ [a-z-]+(?![a-z-])')
+            if ($defaults.Count -ne 1 -or $defaults[0].Value -cnotin @('empty-init 0 expected', 'empty-init 1 other')) {
+                throw 'Missing or unexpected empty-template Git observation.'
+            }
+            if ($defaults[0].Value -ceq 'empty-init 1 other') {
+                $required += @('empty-init-head-lock leading-directory', 'empty-init-reason not-reported')
+            }
+        }
+        foreach ($row in $required) {
             if ([regex]::Matches($text, '(?<![a-z-])' + [regex]::Escape($row) + '(?![a-z-])').Count -ne 1) {
                 throw "Missing or duplicate ownership evidence: $row"
             }
