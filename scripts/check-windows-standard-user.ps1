@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Gateway,
     [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Skill,
     [Parameter(Mandatory, ParameterSetName = 'GitOnly')][switch]$GitOnly,
+    [Parameter(Mandatory, ParameterSetName = 'PublicCli')][switch]$PublicCli,
     [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][switch]$SdkPathProbe,
     [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][string]$SdkRoot,
     [Parameter(Mandatory)][string]$Node,
@@ -24,12 +25,15 @@ $gatewayRevision = if ($SdkPathProbe) {
     'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
 } elseif ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
+} elseif ($PublicCli) {
+    '85b5dee8c686336a1fb9c2aa75441af87fe99f6a'
 } else {
     'bd93e2f1495ad2038b8efc3755b30494318e5e66'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
-$full = !$GitOnly -and !$SdkPathProbe
-$suite = if ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
+$full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli
+$needsRust = $full -or $GitOnly
+$suite = if ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } else { 'standard-user' }
 $usedGuest = if ($full) { $guestRevision } else { $null }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
 $expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
@@ -38,6 +42,10 @@ if ($full) {
     $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy') + $expected
 }
 if ($SdkPathProbe) { $expected = @() }
+if ($PublicCli) {
+    $testPaths = @('src/commands/agent-exec-sandbox-interrupt.windows.live.test.ts')
+    $expected = @('waits for slow sandbox disposal after attached Ctrl+C with the public Windows release CLI')
+}
 
 function Assert-Owned([string]$Path, [string]$Sid) {
     $owner = (Get-Acl -LiteralPath $Path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -108,7 +116,7 @@ if ($Child) {
         $env:PATH = @(
             $bin,
             (Split-Path $Node), (Split-Path $Git)
-            if (!$SdkPathProbe) { Split-Path $Rustc }
+            if ($needsRust) { Split-Path $Rustc }
             $PSHOME,
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
@@ -136,8 +144,10 @@ if ($Child) {
             Write-Output "Completed SDK path diagnostic: $($probe.compactDisposition)."
             exit 0
         }
-        $env:OPENCLAW_E2E_MXC = '1'
-        $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
+        if (!$PublicCli) {
+            $env:OPENCLAW_E2E_MXC = '1'
+            $env:OPENCLAW_E2E_MXC_AUTOREVIEW_GIT = '1'
+        }
         if ($full) {
             $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
             $env:OPENCLAW_E2E_AUTOREVIEW_SKILL = $Skill
@@ -173,7 +183,7 @@ if ($Child) {
         & $Node $corepack enable --install-directory $bin
         & $Node $corepack pnpm install --frozen-lockfile
         Assert-Owned (Join-Path $source 'node_modules') $ExpectedSid
-        if ($full) {
+        if ($full -or $PublicCli) {
             # Use the complete package inventory so developer-only external
             # plugin copies cannot shadow the managed npm installation.
             $inventoryScript = @'
@@ -193,6 +203,7 @@ process.stdout.write(ids.join(','));
                 OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS = $pluginIds
                 OPENCLAW_RUN_NODE_SKIP_DTS_BUILD = '1'
             }
+            if ($PublicCli) { $buildEnvironment['GIT_COMMIT'] = $gatewayRevision }
             $savedBuildEnvironment = @{}
             foreach ($name in $buildEnvironment.Keys) {
                 $savedBuildEnvironment[$name] = @{
@@ -224,7 +235,19 @@ process.stdout.write(ids.join(','));
             }
             Assert-Owned (Join-Path $source 'dist') $ExpectedSid
         }
-        & $Rustc -vV
+        if ($PublicCli) {
+            foreach ($relative in @('openclaw.mjs', 'package.json', 'dist', 'dist/entry.js', 'dist/build-info.json', 'dist/plugin-sdk/sandbox.js')) {
+                $artifact = Get-Item -LiteralPath (Join-Path $source $relative)
+                if ($artifact.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw 'The public CLI must use physical release artifacts.'
+                }
+                Assert-Owned $artifact.FullName $ExpectedSid
+            }
+            $env:OPENCLAW_LIVE_WINDOWS_RELEASE_CLI = '1'
+            $env:OPENCLAW_TEST_RELEASE_CLI_PATH = Join-Path $source 'openclaw.mjs'
+            $env:OPENCLAW_TEST_RELEASE_COMMIT = $gatewayRevision
+        }
+        if ($needsRust) { & $Rustc -vV }
         & $Git --version
         $report = Join-Path $root 'vitest.json'
         $log = Join-Path $root 'vitest.log'
@@ -246,6 +269,31 @@ process.stdout.write(ids.join(','));
             if (@($cases | Where-Object { $_.title -ceq $title }).Count -ne 1) {
                 throw "Missing or duplicate live assertion: $title"
             }
+        }
+        if ($PublicCli) {
+            if (!$result.success -or $result.numFailedTests -ne 0 -or $result.testResults.Count -ne 1 -or
+                $result.testResults[0].status -cne 'passed' -or
+                !$result.testResults[0].name.Replace('\', '/').EndsWith('/' + $testPaths[0])) {
+                throw 'The exact public CLI live case must pass.'
+            }
+            if ((Get-Item -LiteralPath $log).Length -gt 2MB) { throw 'Unexpectedly large public CLI test log.' }
+            $markers = [regex]::Matches((Get-Content -Raw -LiteralPath $log), '(?m)^windows-release-cli (\{[^\r\n]*\})\r?$')
+            if ($markers.Count -ne 1) { throw 'Missing or duplicate public release CLI receipt.' }
+            $release = $markers[0].Groups[1].Value | ConvertFrom-Json
+            $package = Get-Content -Raw -LiteralPath (Join-Path $source 'package.json') | ConvertFrom-Json
+            $files = @('openclaw.mjs', 'package.json', 'dist/entry.js', 'dist/build-info.json', 'dist/plugin-sdk/sandbox.js')
+            if ($release.layout -cne 'built-source' -or $release.commit -cne $gatewayRevision -or $release.version -cne $package.version -or
+                $release.node -cne 'v24.24.0' -or $release.platform -cne 'win32' -or $release.arch -cne 'arm64' -or
+                $release.windowsBuild -lt 22000 -or $release.files.Count -ne $files.Count -or
+                ($release.files -join '|') -cne ($files -join '|')) {
+                throw 'The public release CLI artifact receipt is incomplete.'
+            }
+            @{
+                sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
+                passed = 1; skipped = 0; publicReleaseCli = $true; release = $release
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'result.json')
+            Write-Output 'Standard account passed the public release CLI case with zero skips.'
+            exit 0
         }
         # The upstream Git test also accepts a safe ownership refusal. This lane
         # additionally requires the positive same-owner branch and staged control.
@@ -320,7 +368,7 @@ try {
     if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $cpus.Count -eq 0 -or
         @($cpus | Where-Object { $_ -ne 12 }).Count -ne 0) { throw 'Windows 11 ARM64 is required.' }
     $publicInputs = @($Node, $Git)
-    if ($SdkPathProbe) { $publicInputs += Join-Path $SdkRoot 'package.json' } else { $publicInputs += $Rustc }
+    if ($SdkPathProbe) { $publicInputs += Join-Path $SdkRoot 'package.json' } elseif ($needsRust) { $publicInputs += $Rustc }
     foreach ($file in $publicInputs) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'A public tool input is missing.' }
         if ($file.StartsWith($env:USERPROFILE + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -376,9 +424,14 @@ try {
     if ($SdkPathProbe) {
         foreach ($argument in @('-SdkPathProbe', '-SdkRoot', $SdkRoot)) { $start.ArgumentList.Add($argument) }
     } else {
-        foreach ($argument in @('-SourceSha256', $SourceSha256, '-Rustc', $Rustc)) { $start.ArgumentList.Add($argument) }
+        foreach ($argument in @('-SourceSha256', $SourceSha256)) { $start.ArgumentList.Add($argument) }
+        if ($needsRust) {
+            foreach ($argument in @('-Rustc', $Rustc)) { $start.ArgumentList.Add($argument) }
+        }
     }
-    if ($GitOnly) {
+    if ($PublicCli) {
+        $start.ArgumentList.Add('-PublicCli')
+    } elseif ($GitOnly) {
         $start.ArgumentList.Add('-GitOnly')
     } elseif ($full) {
         $start.ArgumentList.Add('-Skill')
@@ -406,6 +459,9 @@ try {
     if ($SdkPathProbe -and ($receipt.probe.schema -cne 'mxc-sdk-path-v2' -or
         $receipt.probe.compactDisposition -cne 'compact-layout-ready')) {
         throw 'The SDK path diagnostic receipt is incomplete.'
+    }
+    if ($PublicCli -and ($receipt.publicReleaseCli -cne $true -or $receipt.release.commit -cne $gatewayRevision)) {
+        throw 'The public release CLI receipt is incomplete.'
     }
 } catch {
     $failure = $_
@@ -493,6 +549,8 @@ $summary = if ($SdkPathProbe) {
     'Completed Windows SDK path diagnostic; exact account and unloaded profile removed. This control does not qualify the full guest flow.'
 } elseif ($GitOnly) {
     'Passed Windows 11 ARM64 standard-user Git diagnostic: 1 test, zero skips; same-owner original snapshot and private staged control; exact account and unloaded profile removed.'
+} elseif ($PublicCli) {
+    'Passed Windows 11 ARM64 standard-user compiled-source CLI: 1 test, zero skips; attached Ctrl+C and slow disposal; exact account and unloaded profile removed. Installed-package lifecycle remains separate.'
 } else {
     'Passed Windows 11 ARM64 standard-user MXC: 2 tests, zero skips; same-owner Git and staged finding; caller model, denied/revoked/interrupted paths; exact account and unloaded profile removed.'
 }

@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path]
+        options: [command, duplex, protected-skill, components, components-c, gateway, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli]
 
 permissions:
   contents: read
@@ -28,6 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && 'c8e1489d44043e2c46153152a43bccccc27ba3f0') ||
+                (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
                 (inputs.suite == 'standard-user' && 'bd93e2f1495ad2038b8efc3755b30494318e5e66') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
@@ -72,13 +73,13 @@ jobs:
           Remove-Item -LiteralPath $archive
           "QUALIFIED_MXC_SDK=$(Join-Path $inputRoot 'package')" >> $env:GITHUB_ENV
       - name: Activate the package manager declared by the Gateway
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli'
         uses: ./.github/actions/setup-pnpm-store-cache
         with:
           node-version: 24.24.0
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli'
         run: pnpm install --frozen-lockfile
       - name: Build the Gateway used by the reviewer
         if: inputs.suite == 'gateway'
@@ -135,7 +136,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
-        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c'
+        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'standard-user-cli'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -147,7 +148,7 @@ jobs:
           $compiler.DirectoryName >> $env:GITHUB_PATH
           "QUALIFIED_RUSTC=$($compiler.FullName)" >> $env:GITHUB_ENV
       - name: Check out the standard-user qualification driver
-        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-sdk-path'
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-sdk-path' || inputs.suite == 'standard-user-cli'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -177,6 +178,15 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
             -Rustc $env:QUALIFIED_RUSTC
+      - name: Exercise the public CLI as the standard Windows user
+        if: inputs.suite == 'standard-user-cli'
+        timeout-minutes: 28
+        shell: pwsh
+        run: |
+          & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
+            -PublicCli -Gateway $env:GITHUB_WORKSPACE `
+            -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
+            -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Probe SDK executable path spellings as the standard user
         if: inputs.suite == 'standard-user-sdk-path'
         timeout-minutes: 5
@@ -187,7 +197,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'standard-user-cli'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
