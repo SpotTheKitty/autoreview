@@ -62,6 +62,33 @@ function probe(file, cwd) {
 }
 
 let stage = "input";
+// The SDK includes nested manifests; keep its complete tree beside both aliases.
+async function mirrorSdkTree(source, short, deep) {
+  stage = "specimen-directory";
+  await fs.mkdir(short);
+  await fs.mkdir(deep, { recursive: true });
+  const inventory = { files: 0, directories: 0 };
+  for (const entry of await fs.readdir(source, { withFileTypes: true })) {
+    const original = path.join(source, entry.name);
+    const copy = path.join(short, entry.name);
+    const link = path.join(deep, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await mirrorSdkTree(original, copy, link);
+      inventory.files += nested.files;
+      inventory.directories += nested.directories + 1;
+      continue;
+    }
+    stage = "specimen-file";
+    assert.ok(entry.isFile());
+    await fs.copyFile(original, copy);
+    await fs.link(copy, link);
+    stage = "specimen-identity";
+    assert.deepEqual(await fileIdentity(link), await fileIdentity(copy));
+    inventory.files++;
+  }
+  return inventory;
+}
+
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -89,28 +116,20 @@ async function main() {
   const peOffset = image.readUInt32LE(0x3c);
   assert.equal(image.readUInt32LE(peOffset), 0x00004550);
   assert.equal(image.readUInt16LE(peOffset + 4), 0xaa64);
-  stage = "specimen";
+  stage = "specimen-directory";
   const parent = await fs.realpath(values["temp-parent"]);
   const root = await fs.mkdtemp(path.join(parent, "mxc-"));
   let receipt;
   try {
+    stage = "specimen-path";
     const short = path.join(root, "short");
     const deep = deepDirectory(root);
     const shortImage = path.join(short, filename);
     const deepImage = path.join(deep, filename);
     assert.ok(shortImage.length < 260 && !shortImage.startsWith("\\\\?\\"));
     assert.equal(deepImage.length, deepLength);
-    const entries = await fs.readdir(source, { withFileTypes: true });
-    await fs.mkdir(short);
-    await fs.mkdir(deep, { recursive: true });
-    for (const entry of entries) {
-      assert.ok(entry.isFile());
-      const copy = path.join(short, entry.name);
-      const link = path.join(deep, entry.name);
-      await fs.copyFile(path.join(source, entry.name), copy);
-      await fs.link(copy, link);
-      assert.deepEqual(await fileIdentity(link), await fileIdentity(copy));
-    }
+    const inventory = await mirrorSdkTree(source, short, deep);
+    stage = "specimen-identity";
     const aliases = {
       shortPlain: shortImage,
       shortNamespaced: path.toNamespacedPath(shortImage),
@@ -147,7 +166,8 @@ async function main() {
       shortLength: shortImage.length,
       deepLength,
       sameFile: true,
-      siblingFiles: entries.length,
+      siblingFiles: inventory.files,
+      directories: inventory.directories,
       rows,
       disposition,
     };
@@ -165,7 +185,12 @@ async function main() {
   assert.notEqual(receipt.disposition, "unresolved");
 }
 
-main().catch(() => {
-  process.stderr.write(`[mxc-sdk-path] ${stage} failed (exit 1)\n`);
+main().catch((error) => {
+  const allowedCodes = new Set([
+    "ENOENT", "EACCES", "EPERM", "EEXIST", "EINVAL", "ENAMETOOLONG",
+    "ERR_ASSERTION", "ERR_OUT_OF_RANGE", "ERR_INVALID_ARG_TYPE",
+  ]);
+  const code = allowedCodes.has(error?.code) ? error.code : "other";
+  process.stderr.write(`[mxc-sdk-path] ${stage} failed (${code}, exit 1)\n`);
   process.exitCode = 1;
 });
