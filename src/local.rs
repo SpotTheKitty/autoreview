@@ -672,7 +672,17 @@ fn prepare_index(repo: &Repository, base: &str, for_diff: bool) -> io::Result<(T
     let split = copy_indexes(repo, git.path(), sha256)?;
     let owned = format!("--git-dir={dir}");
     if for_diff || split {
-        repo.read(&["init", "-q", "--bare", "--template=", format, dir], 1024)?;
+        repo.read(
+            &[
+                "init",
+                "-q",
+                "--bare",
+                repo.private_init_template(),
+                format,
+                dir,
+            ],
+            1024,
+        )?;
         let objects = path_from_git(repo, "objects")?;
         let objects = objects
             .to_str()

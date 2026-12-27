@@ -50,7 +50,7 @@ pub(super) fn includes_skipped(
         "--object-format={}",
         std::str::from_utf8(format.trim_ascii()).map_err(io::Error::other)?
     );
-    repo.read(&["init", "-q", "--template=", &format, dir], 1024)?;
+    init_worktree(repo, dir, &format)?;
     let info = work.join(".git/info");
     fs::create_dir_all(&info)?;
     fs::copy(
@@ -110,4 +110,53 @@ pub(super) fn includes_skipped(
     repo.read(&["-C", dir, "-c", "index.sparse=false", "add", "-u"], 1024)?;
     let retained = repo.read(&["-C", dir, "ls-files", "--cached", "-z"], names.len())?;
     Ok(names != retained)
+}
+
+fn init_worktree(repo: &Repository, dir: &str, format: &str) -> io::Result<()> {
+    // This queue owns one fresh classification worktree. Reject an existing
+    // entry before Git's init can treat it as a repository to reinitialize.
+    fs::create_dir(dir)?;
+    repo.read(
+        &["init", "-q", repo.private_init_template(), format, dir],
+        1024,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_sparse_worktree_refuses_an_existing_destination() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir(&source)?;
+        let setup = Repository::from_root(&source, &[])?;
+        setup.read(&["init", "-q", "--template=", "-b", "source"], 1024)?;
+        let repo = Repository::open_stream_guest(&source)?;
+        let dest = temp.path().join("sparse-classification");
+        let dir = dest.to_str().unwrap();
+        init_worktree(&repo, dir, "--object-format=sha1")?;
+        let head = fs::read(dest.join(".git/HEAD"))?;
+        assert_eq!(
+            init_worktree(&repo, dir, "--object-format=sha256")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(dest.join(".git/HEAD"))?, head);
+        assert_eq!(
+            init_worktree(
+                &repo,
+                temp.path().join("missing/child").to_str().unwrap(),
+                "--object-format=sha1"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!temp.path().join("missing").try_exists()?);
+        Ok(())
+    }
 }

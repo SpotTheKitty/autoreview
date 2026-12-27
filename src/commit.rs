@@ -28,14 +28,47 @@ pub struct BranchCapture<'a> {
 #[derive(Clone)]
 enum GitHome {
     Operator(Option<PathBuf>),
-    Guest(std::sync::Arc<tempfile::TempDir>),
+    Guest(std::sync::Arc<GuestGit>),
+}
+
+struct GuestGit {
+    _storage: tempfile::TempDir,
+    home: PathBuf,
+    init_template: String,
 }
 
 impl GitHome {
+    fn guest(temp: &Path) -> io::Result<Self> {
+        use std::io::Write;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("autoreview-guest-git-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let storage = builder.tempdir_in(temp)?;
+        let home = storage.path().join("home");
+        let template = storage.path().join("git-template");
+        std::fs::create_dir(&home)?;
+        std::fs::create_dir(&template)?;
+        // Git initializes refs and objects after copying its template. A fixed
+        // HEAD avoids the initial ref transaction that fails in Windows MXC.
+        std::fs::File::create_new(template.join("HEAD"))?.write_all(b"ref: refs/heads/main\n")?;
+        let template = template
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-UTF-8 Git template path"))?;
+        Ok(Self::Guest(std::sync::Arc::new(GuestGit {
+            init_template: format!("--template={template}"),
+            home,
+            _storage: storage,
+        })))
+    }
+
     fn path(&self) -> Option<&Path> {
         match self {
             Self::Operator(path) => path.as_deref(),
-            Self::Guest(dir) => Some(dir.path()),
+            Self::Guest(guest) => Some(&guest.home),
         }
     }
 }
@@ -368,8 +401,7 @@ impl Repository {
             }
             // MXC supplies a writable command temp directory, not an operator
             // profile. Keep this Git home alive through nested reads and revalidation.
-            let home = tempfile::tempdir_in(crate::spool::temp_root(&repo.root)?)?;
-            repo.home = GitHome::Guest(std::sync::Arc::new(home));
+            repo.home = GitHome::guest(&crate::spool::temp_root(&repo.root)?)?;
             return Ok(repo);
         }
         let home = env::var_os("HOME")
@@ -387,6 +419,13 @@ impl Repository {
 
     pub(crate) fn read(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
         self.read_with_home(args, limit, None)
+    }
+
+    pub(crate) fn private_init_template(&self) -> &str {
+        match &self.home {
+            GitHome::Operator(_) => "--template=",
+            GitHome::Guest(guest) => &guest.init_template,
+        }
     }
 
     fn read_with_home(
@@ -1447,6 +1486,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest_template_preserves_index_and_source_head_in_each_object_format() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for format in ["sha1", "sha256"] {
+            let root = temp.path().join(format);
+            std::fs::create_dir(&root)?;
+            let repo = Repository::resolve(&root, &[], true)?;
+            let template = Path::new(
+                repo.private_init_template()
+                    .strip_prefix("--template=")
+                    .unwrap(),
+            );
+            assert_eq!(template.file_name().unwrap(), "git-template");
+            assert_eq!(std::fs::read_dir(template)?.count(), 1);
+            assert!(template.join("HEAD").symlink_metadata()?.is_file());
+            assert_eq!(
+                std::fs::read(template.join("HEAD"))?,
+                b"ref: refs/heads/main\n"
+            );
+            let bootstrap = |args: &[&str]| repo.read(args, 4096);
+            let format_flag = format!("--object-format={format}");
+            let sparse = temp.path().join(format!("sparse-{format}"));
+            let sparse = sparse.to_str().unwrap();
+            bootstrap(&[
+                "init",
+                "-q",
+                repo.private_init_template(),
+                &format_flag,
+                sparse,
+            ])?;
+            assert_eq!(
+                bootstrap(&["-C", sparse, "symbolic-ref", "-q", "HEAD"])?.trim_ascii(),
+                b"refs/heads/main"
+            );
+            assert_eq!(
+                bootstrap(&["-C", sparse, "rev-parse", "--show-object-format"])?.trim_ascii(),
+                format.as_bytes()
+            );
+            bootstrap(&["init", "-q", "--template=", "-b", "source", &format_flag])?;
+            std::fs::write(root.join("value.js"), "base\n")?;
+            bootstrap(&["add", "value.js"])?;
+            bootstrap(&[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "base",
+            ])?;
+            std::fs::write(root.join("value.js"), "staged\n")?;
+            bootstrap(&["add", "value.js"])?;
+            bootstrap(&["update-index", "--split-index"])?;
+            std::fs::write(root.join("value.js"), "working\n")?;
+            let index = std::fs::read(root.join(".git/index"))?;
+            let base = repo.pin("HEAD")?;
+            let result = crate::local::capture(&repo, base.clone(), false, 512_000)?;
+            let record = &result.mixed["value.js"];
+            assert_eq!(record.index_removed.get(&1).unwrap(), "base");
+            assert_eq!(record.working_removed.get(&1).unwrap(), "staged");
+            assert_eq!(repo.pin("HEAD")?, base);
+            assert_eq!(
+                std::fs::read(root.join(".git/HEAD"))?,
+                b"ref: refs/heads/source\n"
+            );
+            assert_eq!(std::fs::read(root.join(".git/index"))?, index);
+            assert_eq!(std::fs::read(root.join("value.js"))?, b"working\n");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn guest_git_home_keeps_repository_policy_and_expires_after_the_last_reader() -> io::Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -1454,6 +1566,7 @@ mod tests {
         std::fs::create_dir(&root)?;
         let repo = Repository::resolve(&root, &[], true)?;
         let home = repo.home.path().unwrap().to_owned();
+        let storage = home.parent().unwrap().to_owned();
         assert!(!home.canonicalize()?.starts_with(root.canonicalize()?));
         assert_eq!(std::fs::read_dir(&home)?.count(), 0);
         let git = |args: &[&str]| -> io::Result<()> {
@@ -1499,7 +1612,7 @@ mod tests {
         drop(repo);
         assert!(home.is_dir());
         drop(nested);
-        assert!(!home.try_exists()?);
+        assert!(!storage.try_exists()?);
         Ok(())
     }
 
@@ -1575,7 +1688,7 @@ mod tests {
         repo.git = shim;
         for diagnose in [false, true] {
             if diagnose {
-                repo.home = GitHome::Guest(std::sync::Arc::new(tempfile::tempdir_in(temp.path())?));
+                repo.home = GitHome::guest(temp.path())?;
             }
             assert!(repo.head_state()?.contains("refs/heads/main"));
             let Err(error) = repo.nested_link("private-fixture-path") else {
