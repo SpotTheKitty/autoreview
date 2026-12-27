@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill]
+        options: [command, duplex, protected-skill, gateway]
 
 permissions:
   contents: read
@@ -24,7 +24,8 @@ jobs:
           repository: openclaw/openclaw
           ref: >-
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
-                (inputs.suite == 'protected-skill' && 'f3f73c6a9a8daa255144ac9b180c72e576c5f919') ||
+                (inputs.suite == 'protected-skill' && '8df73eeafa0fdeae8616b4a292f39254b81156bf') ||
+                (inputs.suite == 'gateway' && '0073e3a52b428dfc600a423032412c990ab2dca3') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -39,6 +40,41 @@ jobs:
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
         run: pnpm install --frozen-lockfile
+      - name: Build the Gateway used by the reviewer
+        if: inputs.suite == 'gateway'
+        run: pnpm build
+      - name: Check out the reviewed Rust guest
+        if: inputs.suite == 'gateway'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 8a39c24e41aa5754a224f625a0ec71c647ba8433
+          path: .qualification/autoreview
+          persist-credentials: false
+      - name: Build and verify the external Windows skill
+        if: inputs.suite == 'gateway'
+        working-directory: .qualification/autoreview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:AUTOREVIEW_BUILD_REVISION = git rev-parse HEAD
+          rustup update stable --no-self-update
+          cargo +stable build --locked --release --target aarch64-pc-windows-msvc
+          $exe = (Get-Item target/aarch64-pc-windows-msvc/release/autoreview.exe).FullName
+          $build = & $exe --build-info | ConvertFrom-Json
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          if ($build.source_revision -cne $env:AUTOREVIEW_BUILD_REVISION -or
+              $build.target -cne 'aarch64-pc-windows-msvc' -or $build.executable_sha256 -cne $digest) {
+            throw 'Guest build identity mismatch.'
+          }
+          $skill = Join-Path $env:RUNNER_TEMP 'exported-autoreview'
+          & $exe skill export --dir $skill
+          & $exe skill verify --dir $skill
+          if ((& $exe guest verify-stream-v1 $skill) -cne 'autoreview-stdio-v1') {
+            throw 'External skill lacks the required duplex protocol.'
+          }
+          "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
+          "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
         shell: pwsh
         run: |
@@ -80,6 +116,11 @@ jobs:
             'protected-skill' {
               $testPaths = @('test/e2e/mxc-protected-skill.live.test.ts')
               $expected = @('exposes only a protected installed skill through Windows MXC')
+            }
+            'gateway' {
+              $env:OPENCLAW_E2E_MXC_AUTOREVIEW = '1'
+              $testPaths = @('test/e2e/mxc-autoreview-duplex.live.test.ts')
+              $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy')
             }
             default { throw 'Unknown Windows guest contract.' }
           }
