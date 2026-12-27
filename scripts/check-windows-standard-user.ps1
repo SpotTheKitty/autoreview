@@ -25,7 +25,7 @@ $gatewayRevision = if ($SdkPathProbe) {
 } elseif ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } else {
-    'b55573302d0863878c781c60c92f2b421b489459'
+    '2fae914b0a078631adc7826eebd1c04770ae8bca'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
 $full = !$GitOnly -and !$SdkPathProbe
