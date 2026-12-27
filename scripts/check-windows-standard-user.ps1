@@ -20,7 +20,7 @@ Set-StrictMode -Version Latest
 $gatewayRevision = if ($GitOnly) {
     'e31464527161671f91eb24b19b843bda7966460e'
 } else {
-    'b003875e91d7183fee40100ec896e5a864d4db30'
+    '754628a81fcc3368bb7761f5ef1bbc266e6292b9'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
 $suite = if ($GitOnly) { 'standard-user-git' } else { 'standard-user' }
