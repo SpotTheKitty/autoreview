@@ -42,55 +42,46 @@ struct Attribution {
     excerpt: String,
 }
 
-fn attribution_error(a: Option<&Attribution>, record: &Record, line: u64) -> Option<&'static str> {
+fn attribution_error(
+    a: Option<&Attribution>,
+    record: &Record,
+    line: u64,
+) -> io::Result<Option<&'static str>> {
     let Some(a) = a else {
-        return Some("mixed path requires explicit source attribution");
+        return Ok(Some("mixed path requires explicit source attribution"));
     };
     if a.record_id != record.id {
-        return Some("mixed source record identity does not match");
+        return Ok(Some("mixed source record identity does not match"));
     }
     let index = a.target == "index";
     let removed = a.side == "removed";
     let source = record.source(index, removed);
     if a.source_id != source.id {
-        return Some("target/side source identity does not match");
+        return Ok(Some("target/side source identity does not match"));
     }
-    let Some(body) = source.body.as_deref() else {
-        return Some("anchor refers to an absent source");
+    let Some(body) = &source.body else {
+        return Ok(Some("anchor refers to an absent source"));
     };
     let row = if removed {
-        let lines = if index {
+        let transition = if index {
             &record.index_removed
         } else {
             &record.working_removed
         };
-        let Some(row) = lines.get(&line) else {
-            return Some("anchor is not a genuinely removed line of this transition");
+        let Some(row) = transition.row(line, body)? else {
+            return Ok(Some(
+                "anchor is not a genuinely removed line of this transition",
+            ));
         };
-        row.as_str()
-    } else if body.is_empty() && line == 1 {
-        ""
+        row
     } else {
-        let Some(row) = usize::try_from(line - 1)
-            .ok()
-            .and_then(|n| body.split_terminator('\n').nth(n))
-        else {
-            return Some("source anchor line is out of range");
+        let Some(row) = body.line(line)? else {
+            return Ok(Some("source anchor line is out of range"));
         };
         row
     };
-    if a.excerpt.is_empty() {
-        return (!(row.is_empty() && a.column == 1))
-            .then_some("source anchor excerpt does not match exactly at line/column");
-    }
-    let offset = usize::try_from(a.column - 1)
-        .ok()
-        .and_then(|n| row.char_indices().nth(n).map(|(byte, _)| byte));
-    if a.excerpt.contains('\n') || !offset.is_some_and(|i| row[i..].starts_with(&a.excerpt)) {
-        Some("source anchor excerpt does not match exactly at line/column")
-    } else {
-        None
-    }
+    Ok((!row.matches_excerpt(a.column, &a.excerpt)?)
+        .then_some("source anchor excerpt does not match exactly at line/column"))
 }
 
 fn text(s: &str, max: usize) -> bool {
@@ -178,12 +169,12 @@ pub fn classify(
             continue;
         }
         if let Some(record) = mixed.get(&path) {
-            if let Some(reason) = (!records.contains(&record.id))
-                .then_some("mixed source record was not supplied to this pass")
-                .or_else(|| {
-                    attribution_error(f.source_attribution.as_ref(), record, f.code_location.line)
-                })
-            {
+            let reason = if records.contains(&record.id) {
+                attribution_error(f.source_attribution.as_ref(), record, f.code_location.line)?
+            } else {
+                Some("mixed source record was not supplied to this pass")
+            };
+            if let Some(reason) = reason {
                 value["attribution_rejection_reason"] = json!(reason);
                 attribution_rejected.push(value);
                 continue;

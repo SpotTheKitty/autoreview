@@ -15,6 +15,7 @@ pub(crate) use compressed::binary_paths;
 mod tabular;
 #[path = "text_blob.rs"]
 mod text_blob;
+pub(crate) use text_blob::segments;
 #[cfg(any(windows, test))]
 #[path = "windows_guest_git.rs"]
 mod windows_guest_git;
@@ -1578,10 +1579,23 @@ mod tests {
             std::fs::write(root.join("value.js"), "working\n")?;
             let index = std::fs::read(root.join(".git/index"))?;
             let base = repo.pin("HEAD")?;
-            let result = crate::local::capture(&repo, base.clone(), false, 512_000, 512_000)?;
+            let result =
+                crate::local::capture(&repo, base.clone(), false, 512_000, 512_000, 512_000)?;
             let record = &result.mixed["value.js"];
-            assert_eq!(record.index_removed.get(&1).unwrap(), "base");
-            assert_eq!(record.working_removed.get(&1).unwrap(), "staged");
+            assert!(
+                record
+                    .index_removed
+                    .row(1, record.base.body.as_ref().unwrap())?
+                    .unwrap()
+                    .matches_excerpt(1, "base")?
+            );
+            assert!(
+                record
+                    .working_removed
+                    .row(1, record.index.body.as_ref().unwrap())?
+                    .unwrap()
+                    .matches_excerpt(1, "staged")?
+            );
             assert_eq!(repo.pin("HEAD")?, base);
             assert_eq!(
                 std::fs::read(root.join(".git/HEAD"))?,

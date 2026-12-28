@@ -1,9 +1,11 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
 mod index;
+mod mixed;
+use mixed::{Removed, Span, Store};
 mod patch;
 mod sparse;
 
-use crate::commit::{Candidate, Repository, oid_ok, verify_object};
+use crate::commit::{Candidate, Repository, oid_ok};
 use crate::spool::Spool;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +18,7 @@ use tempfile::TempDir;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Version {
     pub id: String,
-    pub body: Option<String>,
+    pub body: Option<Span>,
 }
 
 impl Version {
@@ -27,19 +29,29 @@ impl Version {
         }
     }
 
-    fn blob(repo: &Repository, mode: &str, oid: &str, limit: usize) -> io::Result<Self> {
+    fn blob(
+        repo: &Repository,
+        mode: &str,
+        oid: &str,
+        store: &mut Store,
+        limit: usize,
+    ) -> io::Result<Self> {
         if mode == "000000" {
             return Ok(Self::absent());
         }
-        let data = repo.read(&["cat-file", "blob", oid], limit)?;
-        verify_object("blob", &data, oid)?;
+        let start = store.spool.len();
+        let size = repo.blob_size(oid)?;
+        if size > limit {
+            return Err(mixed::capacity());
+        }
+        repo.copy_blob(&mut store.spool, size, oid, |_| {})?;
         Ok(Self {
             id: format!("git:{oid}:{mode}"),
-            body: Some(text(data)?),
+            body: Some(store.since(start)),
         })
     }
 
-    fn working(repo: &Repository, path: &str, limit: usize) -> io::Result<Self> {
+    fn working(repo: &Repository, path: &str, limit: usize, store: &mut Store) -> io::Result<Self> {
         let Some((file, meta)) = repo.open_working_file(path)? else {
             return Ok(Self::absent());
         };
@@ -54,14 +66,24 @@ impl Version {
         #[cfg(not(unix))]
         let executable = false;
         let mode = if executable { "100755" } else { "100644" };
-        let mut data = Vec::new();
-        file.take(limit as u64 + 1).read_to_end(&mut data)?;
-        if data.len() > limit {
-            return Err(io::Error::other("working source exceeds the native budget"));
+        let start = store.spool.len();
+        let mut hash = Sha256::new();
+        let offset_limit =
+            start.saturating_add(usize::try_from(meta.len()).map_err(io::Error::other)?);
+        let copied = store.spool.append_text_with_limit(
+            crate::spool::TextKind::Source,
+            file,
+            offset_limit,
+            |bytes| hash.update(bytes),
+        )?;
+        if copied as u64 != meta.len() {
+            return Err(io::Error::other(
+                "working source size changed during capture",
+            ));
         }
         Ok(Self {
-            id: format!("sha256:{}:{mode}", hex::encode(Sha256::digest(&data))),
-            body: Some(text(data)?),
+            id: format!("sha256:{}:{mode}", hex::encode(hash.finalize())),
+            body: Some(store.since(start)),
         })
     }
 }
@@ -82,8 +104,8 @@ pub struct Record {
     pub base: Version,
     pub index: Version,
     pub working: Version,
-    pub index_removed: BTreeMap<u64, String>,
-    pub working_removed: BTreeMap<u64, String>,
+    pub index_removed: Removed,
+    pub working_removed: Removed,
 }
 
 impl Record {
@@ -92,10 +114,11 @@ impl Record {
         path: &str,
         base: &str,
         c: &Change,
-        patches: (&str, &str),
+        patches: (&Span, &Span),
         working: Version,
-        limit: usize,
+        capture: mixed::Capture<'_>,
     ) -> io::Result<Self> {
+        let mixed::Capture { store, budget } = capture;
         // Re-adding text after a staged binary removal still establishes
         // distinct index and working identities. The removed binary has
         // no textual lines that a reviewer can cite or reproduce.
@@ -105,21 +128,19 @@ impl Record {
                 body: None,
             }
         } else {
-            Version::blob(repo, &c.old_mode, &c.before, limit)?
+            Version::blob(repo, &c.old_mode, &c.before, store, budget)?
         };
-        let index = Version::blob(repo, &c.new_mode, &c.after, limit)?;
+        let index = Version::blob(repo, &c.new_mode, &c.after, store, budget)?;
         let (staged_patch, working_patch) = patches;
-        let index_removed = removed_lines(staged_patch, &before)?;
-        let working_removed = removed_lines(working_patch, &index)?;
-        let fields = [
-            path,
-            base,
-            &before.id,
-            &index.id,
-            &working.id,
-            staged_patch,
-            working_patch,
-        ];
+        let mut available = budget
+            .checked_sub(index.body.as_ref().map_or(0, Span::len))
+            .and_then(|n| n.checked_sub(working.body.as_ref().map_or(0, Span::len)))
+            .ok_or_else(mixed::capacity)?;
+        let index_removed =
+            Removed::collect(staged_patch, before.body.as_ref(), store, &mut available)?;
+        let working_removed =
+            Removed::collect(working_patch, index.body.as_ref(), store, &mut available)?;
+        let fields = [path, base, &before.id, &index.id, &working.id];
         // The released helper hashes Python's ensure_ascii JSON array,
         // including comma-space delimiters and the complete Git patch units.
         let mut hash = Sha256::new();
@@ -136,6 +157,15 @@ impl Record {
                 hash.update(ascii_json(field));
             }
         }
+        for patch in [staged_patch, working_patch] {
+            hash.update(b", \"");
+            patch.visit(|part| {
+                let quoted = ascii_json(part);
+                hash.update(&quoted.as_bytes()[1..quoted.len() - 1]);
+                Ok(())
+            })?;
+            hash.update(b"\"");
+        }
         hash.update(b"]");
         let id = hex::encode(hash.finalize());
         Ok(Self {
@@ -148,6 +178,50 @@ impl Record {
         })
     }
 
+    fn append_context(&self, path: &str, evidence: &mut Spool, available: usize) -> io::Result<()> {
+        let suffix = evidence.len();
+        let opening = format!(
+            "\nMixed source {} record_id={}\n",
+            ascii_json(path),
+            self.id
+        );
+        let bodies = [("index", &self.index), ("working_tree", &self.working)];
+        let mut size = opening.len();
+        for (label, version) in bodies {
+            size = size
+                .saturating_add(label.len() + " source_id=\n\n".len() + version.id.len())
+                .saturating_add(version.body.as_ref().map_or("(absent)".len(), Span::len));
+        }
+        let base_header = format!("base source_id={}\nremoved base lines: ", self.base.id);
+        let index_header = "\nremoved index lines: ";
+        size = size
+            .saturating_add(base_header.len() + index_header.len() + 1)
+            .saturating_add(self.index_removed.json_len())
+            .saturating_add(self.working_removed.json_len());
+        if size > available {
+            return Err(mixed::capacity());
+        }
+        evidence.append(&opening)?;
+        for (label, version) in bodies {
+            evidence.append(&format!("{label} source_id={}\n", version.id))?;
+            if let Some(body) = &version.body {
+                body.append_to(evidence)?;
+            } else {
+                evidence.append("(absent)")?;
+            }
+            evidence.append("\n")?;
+        }
+        evidence.append(&base_header)?;
+        self.index_removed
+            .append_json(self.base.body.as_ref(), evidence)?;
+        evidence.append(index_header)?;
+        self.working_removed
+            .append_json(self.index.body.as_ref(), evidence)?;
+        evidence.append("\n")?;
+        debug_assert_eq!(size, evidence.len() - suffix);
+        Ok(())
+    }
+
     pub fn source(&self, index: bool, removed: bool) -> &Version {
         match (index, removed) {
             (true, true) => &self.base,
@@ -155,41 +229,6 @@ impl Record {
             (false, false) => &self.working,
         }
     }
-}
-
-fn removed_lines(patch: &str, source: &Version) -> io::Result<BTreeMap<u64, String>> {
-    let mut removed = BTreeMap::new();
-    let mut old = None;
-    let lines: Vec<_> = source
-        .body
-        .as_deref()
-        .unwrap_or("")
-        .split_terminator('\n')
-        .collect();
-    for line in patch.split_terminator('\n') {
-        if let Some(hunk) = line.strip_prefix("@@ -") {
-            let n = hunk
-                .split([',', ' '])
-                .next()
-                .unwrap()
-                .parse::<u64>()
-                .map_err(io::Error::other)?;
-            old = Some(n);
-        } else if let Some(n) = old {
-            if let Some(body) = line.strip_prefix('-') {
-                if n == 0 || lines.get((n - 1) as usize) != Some(&body) {
-                    return Err(io::Error::other(
-                        "removed local line differs from its frozen source",
-                    ));
-                }
-                removed.insert(n, body.to_owned());
-            }
-            if line.starts_with(['-', ' ']) {
-                old = n.checked_add(1);
-            }
-        }
-    }
-    Ok(removed)
 }
 
 type Changes = BTreeMap<String, Change>;
@@ -219,6 +258,13 @@ impl Change {
                 .into_iter()
                 .all(|m| matches!(m.as_str(), "000000" | "160000"))
     }
+    fn span(&self, patches: &mixed::Backing, store: &mut Store) -> io::Result<Span> {
+        match &self.patch {
+            Patch::Spooled(range) => Ok(Span::new(patches, range.clone())),
+            Patch::Bounded(body) => store.save(body),
+        }
+    }
+
     fn bounded_text(&self) -> io::Result<&str> {
         match &self.patch {
             Patch::Bounded(body) => Ok(body),
@@ -226,16 +272,22 @@ impl Change {
         }
     }
 
-    fn append_patch(&self, patches: &Spool, target: &mut Spool) -> io::Result<()> {
+    fn append_patch(
+        &self,
+        patches: &Spool,
+        target: &mut Spool,
+        total_prompt_bytes: usize,
+    ) -> io::Result<()> {
         let range = match &self.patch {
             Patch::Bounded(body) => return target.append(body),
             Patch::Spooled(range) => range,
         };
         let mut source = patches.reader()?;
         source.seek(io::SeekFrom::Start(range.start as u64))?;
-        let count = target.append_text(
+        let count = target.append_text_with_limit(
             crate::spool::TextKind::Source,
             source.take(range.len() as u64),
+            total_prompt_bytes,
             |_| {},
         )?;
         if count != range.len() {
@@ -415,6 +467,7 @@ fn queue_header(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<QueueE
 struct PatchStore {
     spool: Spool,
     remaining: usize,
+    max_prompt_bytes: usize,
     total_prompt_bytes: usize,
 }
 
@@ -459,18 +512,56 @@ impl PatchStore {
             repo.stream(&working_args, None, |input| {
                 let mut working_input = BufReader::new(input);
                 let working_entries = queue_header(&mut working_input, limit)?;
-                let staged_names: BTreeSet<_> =
-                    index_entries.iter().map(|e| e.path.as_str()).collect();
-                let mixed = working_entries
+                let staged_by_path: BTreeMap<_, _> =
+                    index_entries.iter().map(|e| (e.path.as_str(), e)).collect();
+                // Full index and working text plus genuinely removed predecessor lines
+                // must accompany every fragment of a mixed path. Reject impossible
+                // budgets before either Git body is copied into private storage.
+                let mut bounded: BTreeSet<String> = untracked
                     .iter()
-                    .map(|e| e.path.as_str())
-                    .chain(untracked.iter().copied())
-                    .filter(|p| staged_names.contains(p))
-                    .map(str::to_owned)
+                    .filter(|path| staged_by_path.contains_key(**path))
+                    .map(|path| (*path).to_owned())
                     .collect();
+                for entry in &working_entries {
+                    let Some(staged) = staged_by_path.get(entry.path.as_str()) else {
+                        continue;
+                    };
+                    if entry.sensitive
+                        || staged.sensitive
+                        || !entry.change.ordinary_text()
+                        || !staged.change.ordinary_text()
+                        || bounded.contains(&entry.path)
+                    {
+                        bounded.insert(entry.path.clone());
+                        continue;
+                    }
+                    let blob_size = |mode: &str, oid: &str| {
+                        if mode == "000000" {
+                            Ok(0)
+                        } else {
+                            repo.blob_size(oid)
+                        }
+                    };
+                    let before = blob_size(&staged.change.old_mode, &staged.change.before)?;
+                    let index = blob_size(&staged.change.new_mode, &staged.change.after)?;
+                    let working = repo
+                        .open_working_file(&entry.path)?
+                        .map_or(Ok(0), |(_, meta)| {
+                            usize::try_from(meta.len()).map_err(io::Error::other)
+                        })?;
+                    // Any excess of base over index must appear in the removed rows.
+                    let minimum = before.max(index).saturating_add(working);
+                    if minimum > self.max_prompt_bytes {
+                        return Err(mixed::capacity());
+                    }
+                    self.total_prompt_bytes = self
+                        .total_prompt_bytes
+                        .checked_sub(minimum)
+                        .ok_or_else(mixed::capacity)?;
+                }
                 Ok((
-                    self.read(index_input, index_entries, &mixed, omitted, limit)?,
-                    self.read(working_input, working_entries, &mixed, omitted, limit)?,
+                    self.read(index_input, index_entries, &bounded, omitted, limit)?,
+                    self.read(working_input, working_entries, &bounded, omitted, limit)?,
                 ))
             })
         })
@@ -480,7 +571,7 @@ impl PatchStore {
         &mut self,
         input: impl BufRead,
         entries: Vec<QueueEntry>,
-        mixed: &BTreeSet<String>,
+        bounded: &BTreeSet<String>,
         omitted: &mut BTreeSet<String>,
         limit: usize,
     ) -> io::Result<Changes> {
@@ -494,7 +585,7 @@ impl PatchStore {
         } in entries
         {
             units.begin(type_change)?;
-            if !sensitive && change.ordinary_text() && !mixed.contains(&path) {
+            if !sensitive && change.ordinary_text() && !bounded.contains(&path) {
                 let start = self.spool.len();
                 // Each ordinary patch byte must appear in at least one prompt. Stop
                 // here when even all allowed passes cannot carry the tracked queues.
@@ -506,8 +597,8 @@ impl PatchStore {
                 )?;
                 change.patch = Patch::Spooled(start..self.spool.len());
             } else {
-                // Mixed patches are needed in memory to bind source identities. Charge
-                // both layers before rendering, so a rejected path never enters the spool.
+                // Special entries and re-added untracked files retain their independent
+                // metadata and text budgets before rendering.
                 let budget = if sensitive { limit } else { self.remaining };
                 let mut bytes = Vec::new();
                 (&mut units)
@@ -1347,6 +1438,7 @@ pub fn capture(
     base: String,
     explicit: bool,
     limit: usize,
+    max_prompt_bytes: usize,
     total_prompt_bytes: usize,
 ) -> io::Result<Candidate> {
     let projected_autocrlf = repo.projected_autocrlf()?;
@@ -1382,6 +1474,7 @@ pub fn capture(
     let mut patches = PatchStore {
         spool: Spool::new(&repo.root)?,
         remaining: limit,
+        max_prompt_bytes,
         total_prompt_bytes,
     };
     let (staged, mut unstaged) =
@@ -1427,6 +1520,8 @@ pub fn capture(
     if paths.is_empty() && omitted == (0, 0) {
         evidence.append(&format!("# Selected Local Scope\nbase: {base}\nZero selected changes: base, index and working tree agree; no untracked inputs.\n"))?;
     }
+    let mut sources = Store::new(&repo.root)?;
+    let patch_reader = std::sync::Arc::new(std::sync::Mutex::new(patches.spool.reader()?));
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
     let mut single_line_paths = BTreeSet::new();
@@ -1436,9 +1531,9 @@ pub fn capture(
         let a = staged.get(path);
         let b = unstaged.get(path);
         let new = untracked.contains(path.as_str());
-        // Ordinary single-layer text lives in the spool. Mixed source versions,
-        // untracked text and special entries keep their aggregate admission budget.
-        let ordinary = a
+        // Only regular tracked queues can have a spooled patch. Special entries
+        // and untracked source still share the bounded metadata/text allowance.
+        let streamed = a
             .or(b)
             .is_some_and(|change| matches!(change.patch, Patch::Spooled(_)));
         let start = evidence.len();
@@ -1463,11 +1558,16 @@ pub fn capture(
         if !crate::path_policy::canonical(path) {
             return Err(io::Error::other("local path outside native admission"));
         }
+        let source_limit = if streamed {
+            max_prompt_bytes
+        } else {
+            remaining
+        };
         let cached = mixed.get(path).map(|record: &Record| &record.working);
         let fresh = if cached.is_none()
             && (new || (a.is_some() && b.is_some()) || a.is_some_and(|c| c.new_mode == "000000"))
         {
-            Some(Version::working(repo, path, remaining)?)
+            Some(Version::working(repo, path, source_limit, &mut sources)?)
         } else {
             None
         };
@@ -1485,13 +1585,14 @@ pub fn capture(
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
             c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
-            c.append_patch(&patches.spool, &mut evidence)?;
+            c.append_patch(&patches.spool, &mut evidence, total_prompt_bytes)?;
         }
         let untracked_section = if new {
             let content = working
                 .as_ref()
-                .and_then(|v| v.body.as_deref())
-                .ok_or_else(|| io::Error::other("untracked file disappeared"))?;
+                .and_then(|v| v.body.as_ref())
+                .ok_or_else(|| io::Error::other("untracked file disappeared"))?
+                .bounded_string(remaining)?;
             use std::fmt::Write;
             let mut section = format!("# Untracked File\npath: {}", ascii_json(path));
             let lines = content
@@ -1532,7 +1633,7 @@ pub fn capture(
             if let Some(section) = &untracked_section {
                 evidence.append(section)?;
             } else if let Some(change) = b {
-                change.append_patch(&patches.spool, &mut evidence)?;
+                change.append_patch(&patches.spool, &mut evidence, total_prompt_bytes)?;
             }
         }
         if let Some(c) = a.filter(|_| new || b.is_some()) {
@@ -1542,45 +1643,42 @@ pub fn capture(
                     if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
                         return Err(io::Error::other("staged and unstaged queues disagree"));
                     }
+                    let staged_patch = c.span(&patch_reader, &mut sources)?;
                     let working_patch = match &untracked_section {
-                        Some(section) => section.as_str(),
+                        Some(section) => sources.save(section)?,
                         None => b
                             .ok_or_else(|| io::Error::other("missing mixed working patch"))?
-                            .bounded_text()?,
+                            .span(&patch_reader, &mut sources)?,
+                    };
+                    let allowance = if streamed {
+                        source_limit
+                    } else {
+                        max_prompt_bytes.min(source_limit.saturating_sub(evidence.len() - start))
                     };
                     entry.insert(Record::freeze(
                         repo,
                         path,
                         &base,
                         c,
-                        (c.bounded_text()?, working_patch),
+                        (&staged_patch, &working_patch),
                         fresh.ok_or_else(|| io::Error::other("missing mixed working snapshot"))?,
-                        remaining.saturating_sub(evidence.len() - start),
+                        mixed::Capture {
+                            store: &mut sources,
+                            budget: allowance,
+                        },
                     )?)
                 }
             };
-            span.repeated_suffix = Some(evidence.len());
-            evidence.append(&format!(
-                "\nMixed source {} record_id={}\n",
-                ascii_json(path),
-                record.id
-            ))?;
-            for (label, v) in [("index", &record.index), ("working_tree", &record.working)] {
-                evidence.append(&format!(
-                    "{label} source_id={}\n{}\n",
-                    v.id,
-                    v.body.as_deref().unwrap_or("(absent)")
-                ))?;
-            }
-            evidence.append(&format!(
-                "base source_id={}\nremoved base lines: {}\nremoved index lines: {}\n",
-                record.base.id,
-                serde_json::to_string(&record.index_removed)?,
-                serde_json::to_string(&record.working_removed)?
-            ))?;
+            let suffix = evidence.len();
+            span.repeated_suffix = Some(suffix);
+            record.append_context(
+                path,
+                &mut evidence,
+                max_prompt_bytes.min(total_prompt_bytes.saturating_sub(suffix)),
+            )?;
         }
         let span_bytes = evidence.len() - start;
-        if !ordinary {
+        if !streamed {
             if span_bytes > remaining {
                 return Err(io::Error::other(
                     "local candidate exceeds the native capture limit",
@@ -1661,6 +1759,7 @@ mod tests {
         let mut store = PatchStore {
             spool: Spool::new(root).unwrap(),
             remaining: limit,
+            max_prompt_bytes: limit,
             total_prompt_bytes: usize::MAX,
         };
         let err = store
@@ -1674,11 +1773,8 @@ mod tests {
             )
             .err()
             .unwrap();
-        assert_eq!(
-            err.to_string(),
-            "local candidate exceeds the native capture limit"
-        );
-        assert!(store.remaining < limit && store.remaining > 0);
+        assert_eq!(err.to_string(), mixed::capacity().to_string());
+        assert_eq!(store.remaining, limit);
         assert_eq!(store.spool.reader().unwrap().metadata().unwrap().len(), 0);
     }
 
@@ -1721,7 +1817,7 @@ mod tests {
             for path in &paths[..staged] {
                 git(root, &["add", "--", path]);
             }
-            let candidate = capture(&repo, head.clone(), false, 8192, 32_768).unwrap();
+            let candidate = capture(&repo, head.clone(), false, 8192, 8192, 32_768).unwrap();
             assert!(candidate.evidence.len() > 8192);
             let mut reader = candidate.evidence.reader().unwrap();
             reader.rewind().unwrap();
@@ -1742,17 +1838,17 @@ mod tests {
             if staged == 2 {
                 // Each queue fits separately. Together they exceed what the
                 // requested passes could carry, before any per-pass framing.
-                let err = capture(&repo, head.clone(), false, 8192, 8192)
+                let err = capture(&repo, head.clone(), false, 8192, 8192, 8192)
                     .err()
                     .expect("combined ordinary patches must exceed the prompt capacity");
                 assert!(err.to_string().contains("total prompt capacity"));
             }
         }
         fs::write(root.join("a.txt"), "oversize\n".repeat(1200)).unwrap();
-        assert!(capture(&repo, head.clone(), false, 8192, 32_768).is_err()); // mixed snapshots remain bounded
+        assert!(capture(&repo, head.clone(), false, 8192, 8192, 32_768).is_err()); // mixed snapshots remain bounded
         git(root, &["reset", "-q", "HEAD", "--", "."]);
         assert!(
-            capture(&repo, head, false, 8192, 32_768)
+            capture(&repo, head, false, 8192, 8192, 32_768)
                 .unwrap()
                 .evidence
                 .len()
@@ -1857,6 +1953,7 @@ mod tests {
                     &repo,
                     repo.head_state().unwrap(),
                     false,
+                    1_000_000,
                     1_000_000,
                     1_000_000
                 )
@@ -2021,9 +2118,9 @@ mod tests {
         git(root, &["commit", "-qm", "base"]);
         let repo = Repository::open(root).unwrap();
         let head = repo.pin("HEAD").unwrap();
-        assert!(capture(&repo, head.clone(), false, 512000, 512000).is_err());
+        assert!(capture(&repo, head.clone(), false, 512000, 512000, 512000).is_err());
         assert!(
-            capture(&repo, head.clone(), true, 512000, 512000)
+            capture(&repo, head.clone(), true, 512000, 512000, 512000)
                 .unwrap()
                 .paths
                 .is_empty()
@@ -2036,7 +2133,7 @@ mod tests {
         for path in ["unstaged.js", "mixed.js", "new.js", "readded.js"] {
             fs::write(root.join(path), "// working β\n").unwrap();
         }
-        let result = capture(&repo, head.clone(), false, 512000, 512000).unwrap();
+        let result = capture(&repo, head.clone(), false, 512000, 512000, 512000).unwrap();
         assert_eq!(result.paths.len(), 5);
         assert_eq!(
             result
@@ -2056,23 +2153,48 @@ mod tests {
         );
         assert_eq!(result.mixed.len(), 2);
         let m = &result.mixed["mixed.js"];
-        assert_eq!(m.index_removed.get(&1).unwrap(), "// base");
-        assert_eq!(m.working_removed.get(&1).unwrap(), "// index α");
+        assert_eq!(
+            m.index_removed
+                .row(1, m.base.body.as_ref().unwrap())
+                .unwrap()
+                .unwrap()
+                .bounded_string(64)
+                .unwrap(),
+            "// base"
+        );
+        assert_eq!(
+            m.working_removed
+                .row(1, m.index.body.as_ref().unwrap())
+                .unwrap()
+                .unwrap()
+                .bounded_string(64)
+                .unwrap(),
+            "// index α"
+        );
         let readded = &result.mixed["readded.js"];
         assert!(readded.index.body.is_none());
-        assert_eq!(readded.working.body.as_deref(), Some("// working β\n"));
+        assert_eq!(
+            readded
+                .working
+                .body
+                .as_ref()
+                .unwrap()
+                .bounded_string(64)
+                .unwrap(),
+            "// working β\n"
+        );
 
         git(root, &["config", "diff.custom.textconv", "fixture"]);
         assert_eq!(
-            capture(&repo, head.clone(), false, 512000, 512000)
+            capture(&repo, head.clone(), false, 512000, 512000, 512000)
                 .unwrap()
                 .paths,
             result.paths
         );
         git(root, &["config", "diff.orderFile", "order"]);
-        assert!(capture(&repo, head.clone(), false, 512000, 512000).is_err());
+        assert!(capture(&repo, head.clone(), false, 512000, 512000, 512000).is_err());
         fs::write(root.join("order"), "staged.js\nmixed.js\nreadded.js\n").unwrap();
-        let ordered = capture(&repo, head, false, 512000, 512000).unwrap();
+        let ordered = capture(&repo, head, false, 512000, 512000, 512000).unwrap();
         assert_eq!(
             ordered
                 .files
