@@ -4,7 +4,7 @@
 
 * All five reviewers receive the operator’s proxy settings. Codex also preserves explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
 
-* Isolated reviewers retain external TLS trust bundles and certificate directories. Paths resolve before the reviewer changes its working directory. A repository-controlled CA is excluded.
+* Isolated reviewers retain external TLS trust bundles and inspectable certificate directories. Paths resolve before the reviewer changes its working directory. An unsafe or uninspectable directory list is omitted.
 
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 

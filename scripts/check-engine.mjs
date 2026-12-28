@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { createServer as createTlsServer } from "node:https";
+import { createServer as createTlsServer, request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -169,6 +169,23 @@ async function configureFixture() {
   } else server = createServer(handle);
   await new Promise((yes,no) => { server.once("error",no); server.listen(0,"127.0.0.1",yes); });
   const url = (engine === "codex" || explicitTrust ? "https" : "http") + "://127.0.0.1:" + server.address().port;
+  if (explicitTrust && engine === "pi") {
+    const ca = readFileSync(join(root,"ca.crt"));
+    writeFileSync(join(repo,"candidate-ca.pem"),ca);
+    // Pi can report only a generic connection error. Independently establish
+    // which trust state permits a handshake with this exact endpoint.
+    const handshake = ca => new Promise((yes,no) => {
+      const req = httpsRequest(url,{method:"HEAD",ca,agent:false},res => {
+        res.resume();
+        yes(res.statusCode);
+      });
+      req.once("error",no);
+      req.setTimeout(4000,() => req.destroy(new Error("fixture handshake timed out")));
+      req.end();
+    });
+    await assert.rejects(handshake([]), error => ["UNABLE_TO_VERIFY_LEAF_SIGNATURE","UNABLE_TO_GET_ISSUER_CERT_LOCALLY"].includes(error.code));
+    assert.equal(await handshake(ca),404);
+  }
   const home = join(root, "home");
   mkdirSync(home, {mode:0o700});
   Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
@@ -489,22 +506,31 @@ try {
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
       if (explicitTrust && engine === "pi") {
-        // The identical CA inside the reviewed repository must not establish
-        // trust. Observe the failed handshake before accepting a failure verdict.
-        const inside = join(repo,"candidate-ca.pem");
-        writeFileSync(inside,readFileSync(join(root,"ca.crt")));
+        // Only the CA location changes between the positive, negative and
+        // restored Pi runs. Pi itself must contact the endpoint in all three.
         const previousReport = readFileSync(reportPath), previousConnections = tlsConnections, previousRequests = requests;
-        const negativeArgs = args.slice(args.indexOf("--mode"));
-        negativeArgs[negativeArgs.indexOf("--engine-timeout-seconds")+1] = "20";
-        const denied = spawn(native,negativeArgs,{cwd:repo,env:{...directEnv,PATH:path,NODE_EXTRA_CA_CERTS:inside},
-          stdio:"ignore",timeout:45000});
-        const failure = await new Promise((yes,no) => {denied.once("error",no);denied.once("close",yes);});
+        const repeatReview = ca => new Promise((yes,no) => {
+          const child = spawn(native,args.slice(args.indexOf("--mode")),{cwd:repo,
+            env:{...directEnv,PATH:path,NODE_EXTRA_CA_CERTS:ca},stdio:"ignore",timeout:(timeout*4+60)*1000});
+          child.once("error",no);
+          child.once("close",yes);
+        });
+        const failure = await repeatReview(join(repo,"candidate-ca.pem"));
         assert.equal(failure,1);
         const rejected = JSON.parse(readFileSync(statusPath));
+        assert.equal(rejected.reason,"engine_failed");
+        assert.equal(rejected.timed_out,false);
         assert.ok(tlsConnections > previousConnections && requests === previousRequests,
           `candidate CA reached ${tlsConnections-previousConnections} TLS connections and ${requests-previousRequests} HTTP requests (${rejected.reason})`);
         assert.deepEqual(readFileSync(reportPath),previousReport);
+        assert.deepEqual(readFileSync(humanPath),human);
         assert.equal(rejected.report_produced,false);
+        const recovery = await repeatReview(directEnv.NODE_EXTRA_CA_CERTS);
+        if (fixtureError) throw fixtureError;
+        assert.equal(recovery,0);
+        assert.ok(requests > previousRequests, "restored external CA did not deliver another review");
+        assert.deepEqual(readFileSync(reportPath),previousReport);
+        assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
       }
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
         streamed:!!values.stream,authenticated_proxy:viaProxy,external_ca:explicitTrust,
