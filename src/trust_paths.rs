@@ -118,11 +118,26 @@ fn vendor_path(selector: &Path, resolved: PathBuf) -> PathBuf {
     // Several TLS clients join a hash filename with a forward slash. Keep
     // the DOS or UNC spelling when it names the checked path, including missing tails.
     let plain = crate::spool::windows_path(&resolved);
-    if plain != resolved && resolve(&plain, &mut Vec::new(), None).is_ok_and(|p| p == resolved) {
-        plain
-    } else {
-        resolved
+    if plain == resolved || !std::path::absolute(&plain).is_ok_and(|p| p == plain) {
+        return resolved;
     }
+    // Missing-tail reconstruction cannot establish the identity of an existing
+    // file. For genuinely missing paths the tagged helper compares native errors.
+    let equivalent = match plain.canonicalize() {
+        Ok(path) => path == resolved,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            resolved
+                .canonicalize()
+                .is_err_and(|other| other.raw_os_error() == e.raw_os_error())
+        }
+        Err(_) => false,
+    };
+    if equivalent { plain } else { resolved }
 }
 
 enum PathError {
@@ -300,6 +315,9 @@ mod tests {
                 "fixture needs an ordinary Windows drive or UNC path"
             );
             let plain_cert = plain.join("roots.pem");
+            let literal_dot = base.join("roots.pem.");
+            fs::write(&literal_dot, b"literal trailing period").unwrap();
+            assert_eq!(vendor_path(&plain_cert, literal_dot.clone()), literal_dot);
             assert_eq!(
                 normalize(&repo, CODEX, plain_cert.as_os_str()).as_deref(),
                 Some(plain_cert.as_os_str())
