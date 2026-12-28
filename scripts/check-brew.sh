@@ -118,9 +118,9 @@ test "$("$installed" --version)" = "autoreview source-sha256:$expected"
 brew test openclaw/tap/autoreview
 node scripts/check-native-review.mjs --installed-smoke "$installed" "$2" "$3"
 test "$(shasum -a 256 "$hold/registered-skill/scripts/autoreview" | cut -d' ' -f1)" = "${previous##*:}"
-# Restore the previous public formula under its normal name, leaving operator
-# skill copies outside the keg untouched across upgrade and rollback.
-brew uninstall --force openclaw/tap/autoreview
+# The first uninstall covered normal dependency removal. Keep dependencies for
+# the rollback, which checks the previous formula and the copies outside its keg.
+HOMEBREW_NO_AUTOREMOVE=1 brew uninstall --force openclaw/tap/autoreview
 cp "$hold/published.rb" "$formula"
 brew install openclaw/tap/autoreview
 test "$("$installed" --version)" = "$previous"
