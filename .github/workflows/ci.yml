@@ -22,6 +22,13 @@ jobs:
         run: rustup update stable --no-self-update
       # The six consumers compile and exercise these exact packaged bytes.
       - run: cargo +stable package --locked --no-verify
+      - name: Check the packaged CLI on its minimum supported Rust version
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          source_dir="$RUNNER_TEMP/minimum-rust-crate"
+          mkdir "$source_dir"
+          tar -xf target/package/*.crate -C "$source_dir" --strip-components=1
+          cargo +1.85.0 check --locked --manifest-path "$source_dir/Cargo.toml"
       - id: crate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
