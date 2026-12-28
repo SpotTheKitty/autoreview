@@ -271,6 +271,59 @@ impl<'a> Lines<'a> {
     }
 }
 
+const BLOCK: usize = 64 * 1024;
+
+// Hunk and removal rows advance through each source in order. Read adjacent
+// short rows together, even when an individual row crosses a block boundary.
+struct Window<'a> {
+    source: &'a Span,
+    signal: &'a AtomicUsize,
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl<'a> Window<'a> {
+    fn new(source: &'a Span, signal: &'a AtomicUsize) -> Self {
+        Self {
+            source,
+            signal,
+            start: 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn prefix(&mut self, row: &Span, max: usize) -> io::Result<&[u8]> {
+        super::capture_active(self.signal)?;
+        let len = row.len().min(max);
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let start = row.range.start - self.source.range.start;
+        if start < self.start || start + len > self.start + self.bytes.len() {
+            self.start = start;
+            let end = start.saturating_add(BLOCK).min(self.source.len());
+            self.bytes.resize(end - start, 0);
+            self.source
+                .slice(start..end)
+                .reader(self.signal)
+                .read_exact(&mut self.bytes)?;
+        }
+        let offset = start - self.start;
+        Ok(&self.bytes[offset..offset + len])
+    }
+
+    fn visit(
+        &mut self,
+        row: &Span,
+        mut consume: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if row.len() > BLOCK {
+            return row.visit(self.signal, consume);
+        }
+        consume(std::str::from_utf8(self.prefix(row, BLOCK)?).map_err(io::Error::other)?)
+    }
+}
+
 // A fixed-width removal index keeps even a patch with millions of removed
 // lines off the heap. Offsets address validated slices of the frozen predecessor.
 const INDEX_BYTES: usize = 49;
@@ -291,15 +344,15 @@ impl Removed {
         use std::fmt::Write;
         let signal = store.signal;
         let mut patch_lines = Lines::new(patch, signal)?;
+        let mut patch_bytes = Window::new(patch, signal);
+        let mut source_bytes = source.map(|s| Window::new(s, signal));
         let mut source_lines = source.map(|s| Lines::new(s, signal)).transpose()?;
         let start = store.spool.len();
         let mut index = String::new();
         let mut content_len: usize = 0;
         let (mut old, mut at) = (None, 0_u64);
         while let Some(row) = patch_lines.next()? {
-            let mut prefix = [0u8; 96];
-            let n = row.reader(signal).read(&mut prefix)?;
-            let head = &prefix[..n];
+            let head = patch_bytes.prefix(&row, 96)?;
             if let Some(hunk) = head.strip_prefix(b"@@ -") {
                 let number = hunk
                     .split(|b| matches!(b, b',' | b' '))
@@ -314,7 +367,8 @@ impl Removed {
                 continue;
             }
             let Some(n) = old else { continue };
-            if head.first() == Some(&b'-') {
+            let marker = head.first().copied();
+            if marker == Some(b'-') {
                 let err = || io::Error::other("removed local line differs from its frozen source");
                 if n <= at {
                     return Err(err());
@@ -327,11 +381,21 @@ impl Removed {
                         break line;
                     }
                 };
-                if !actual.matches(&row.slice(1..row.len()), signal)? {
+                let source_bytes = source_bytes.as_mut().ok_or_else(err)?;
+                let expected = row.slice(1..row.len());
+                if actual.len() != expected.len() {
+                    return Err(err());
+                }
+                let matches = if expected.len() <= BLOCK {
+                    source_bytes.prefix(&actual, BLOCK)? == patch_bytes.prefix(&expected, BLOCK)?
+                } else {
+                    actual.matches(&expected, signal)?
+                };
+                if !matches {
                     return Err(err());
                 }
                 let mut entry_len = n.to_string().len() + 5 + usize::from(content_len != 0);
-                actual.visit(signal, |part| {
+                source_bytes.visit(&actual, |part| {
                     entry_len = entry_len.saturating_add(serde_json::to_string(part)?.len() - 2);
                     if entry_len > *available {
                         return Err(capacity());
@@ -347,7 +411,7 @@ impl Removed {
                     index.clear();
                 }
             }
-            if matches!(head.first(), Some(b'-' | b' ')) {
+            if matches!(marker, Some(b'-' | b' ')) {
                 old = n.checked_add(1);
             }
         }
@@ -414,29 +478,66 @@ impl Removed {
         target: &mut Spool,
         signal: &AtomicUsize,
     ) -> io::Result<()> {
-        target.append("{")?;
+        use std::fmt::Write;
+        let mut out = String::from("{");
         if let Some(map) = &self.entries {
             let mut rows = BufReader::new(map.reader(signal));
             let mut bytes = [0; INDEX_BYTES];
             let source = source.ok_or_else(|| io::Error::other("missing removal predecessor"))?;
+            let mut source_bytes = Window::new(source, signal);
             for i in 0..map.len() / INDEX_BYTES {
                 rows.read_exact(&mut bytes)?;
                 let (line, row) = Self::decode(&bytes, source)?;
-                target.append(&format!("{}\"{line}\":\"", if i == 0 { "" } else { "," }))?;
-                row.visit(signal, |part| {
+                write!(out, "{}\"{line}\":\"", if i == 0 { "" } else { "," }).unwrap();
+                source_bytes.visit(&row, |part| {
                     let json = serde_json::to_string(part)?;
-                    target.append(&json[1..json.len() - 1])
+                    out.push_str(&json[1..json.len() - 1]);
+                    if out.len() >= BLOCK {
+                        target.append(&out)?;
+                        out.clear();
+                    }
+                    Ok(())
                 })?;
-                target.append("\"")?;
+                out.push('"');
             }
         }
-        target.append("}")
+        out.push('}');
+        target.append(&out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_removals_and_long_utf8_rows_share_exact_json_framing() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let signal = &AtomicUsize::new(0);
+        let mut store = Store::new(root.path(), signal)?;
+        let mut rows: Vec<_> = (0..4000)
+            .map(|n| format!("row {n}: \"界🔧\"\\end"))
+            .collect();
+        rows[2100] = format!("{}🔧\t\r", "x".repeat(BLOCK - 1));
+        let source = store.save(&rows.join("\n"))?;
+        let mut patch = format!("@@ -1,{} +0,0 @@\n", rows.len());
+        for row in &rows {
+            patch.push('-');
+            patch.push_str(row);
+            patch.push('\n');
+        }
+        let patch = store.save(&patch)?;
+        let mut available = usize::MAX;
+        let removed = Removed::collect(&patch, Some(&source), &mut store, &mut available)?;
+        let mut rendered = Store::new(root.path(), signal)?;
+        removed.append_json(Some(&source), &mut rendered.spool, signal)?;
+        let text = rendered
+            .since(0)
+            .bounded_string(removed.json_len(), signal)?;
+        let expected: std::collections::BTreeMap<_, _> = (1u64..).zip(rows).collect();
+        assert_eq!(text, serde_json::to_string(&expected)?);
+        Ok(())
+    }
 
     #[test]
     fn removed_rows_bind_unicode_columns_hunks_and_literal_headers() -> io::Result<()> {
