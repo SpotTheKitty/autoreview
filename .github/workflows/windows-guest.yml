@@ -27,7 +27,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
-                (inputs.suite == 'components-c' && '938608ed81cff1ccb916e50ce3e723b2deb8fb1e') ||
+                (inputs.suite == 'components-c' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'capture-holder' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
@@ -432,32 +432,89 @@ jobs:
             throw 'Native Windows 11 ARM64 and ARM64 Node are required.'
           }
           $changedC = '${{ inputs.suite }}' -eq 'components-c'
-          if ($changedC) {
-            $holderReport = Join-Path $env:RUNNER_TEMP 'agent-exec-capture-holder-control.log'
-            if (Test-Path -LiteralPath $holderReport) { throw 'Holder control report must be fresh.' }
-            node --disable-warning=ExperimentalWarning --import ./scripts/tsx.mjs scripts/test-agent-exec-capture-holder.mts |
-              Tee-Object -FilePath $holderReport
-            if ($LASTEXITCODE -ne 0) { throw 'The native capture-holder control failed.' }
-            if ((Get-Item -LiteralPath $holderReport).Length -gt 16KB) { throw 'Unexpectedly large holder control report.' }
-            $holderLines = @(Get-Content -LiteralPath $holderReport)
-            if ($holderLines.Count -ne 1 -or $holderLines[0] -cnotmatch '^\[agent-exec-capture-holder-control\] (\{.*\})$') {
-              throw 'Expected exactly one capture-holder control receipt.'
-            }
-            $holderControl = $Matches[1] | ConvertFrom-Json
-            $holderCountNames = @('worker', 'broker', 'unknown', 'localReferences', 'loaded', 'brokerRetained',
-              'processBorrowers', 'operationBorrowers', 'otherBorrowers')
-            if ($holderControl.status -cne 'complete' -or $holderControl.generation -cne 'absent' -or
-                $holderControl.busy -cnotin @('EBUSY', 'EPERM', 'EACCES') -or
-                $holderControl.holder.status -cne 'leaf-listed' -or $holderControl.holder.leaf -cne 'database' -or
-                $holderControl.holder.syscall -cne 'unlink' -or $holderControl.holder.worker -ne 1 -or
-                $holderControl.holder.localReferences -ne 1) {
-              throw 'The native control did not identify and release its actual capture holder.'
-            }
-            foreach ($name in $holderCountNames) {
-              $count = $holderControl.holder.$name
-              if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or $count -gt 9999) {
-                throw 'Invalid capture-holder control count.'
+          function Restore-ComponentCaptureEnvironment([hashtable]$Values, [hashtable]$Saved) {
+            foreach ($name in $Values.Keys) {
+              $entry = $Saved[$name]
+              if ($entry.Present) { Set-Item -LiteralPath "Env:$name" -Value $entry.Value }
+              else { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+              if ((Test-Path -LiteralPath "Env:$name") -ne $entry.Present -or
+                  ($entry.Present -and [Environment]::GetEnvironmentVariable($name, 'Process') -cne $entry.Value)) {
+                throw 'Capture qualification environment restoration failed.'
               }
+            }
+          }
+          if ($changedC) {
+            if ((node --version) -cne 'v24.24.0') { throw 'The pinned Node runtime is required.' }
+            $programFiles = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion' -Name ProgramFilesDir
+            $expectedPwsh = [IO.Path]::GetFullPath((Join-Path $programFiles 'PowerShell/7/pwsh.exe'))
+            $pwsh = Get-Item -LiteralPath ([Environment]::ProcessPath)
+            if ($pwsh.PSIsContainer -or $pwsh.FullName -ine $expectedPwsh -or
+                (Join-Path $PSHOME 'pwsh.exe') -ine $expectedPwsh) {
+              throw 'Capture qualification requires the current installed PowerShell 7 executable.'
+            }
+            $ancestor = $pwsh
+            while ($null -ne $ancestor) {
+              if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'PowerShell ancestry must be physical.' }
+              $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
+            }
+            $signature = Get-AuthenticodeSignature -LiteralPath $pwsh.FullName
+            if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+                $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'Microsoft Corporation') {
+              throw 'Capture qualification requires valid Microsoft-signed PowerShell.'
+            }
+            $captureEnvironment = @{
+              OPENCLAW_TEST_CAPTURE_PWSH = $pwsh.FullName
+              OPENCLAW_TEST_CAPTURE_PWSH_SHA256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $pwsh.FullName).Hash.ToLowerInvariant()
+            }
+            $savedCaptureEnvironment = @{}
+            foreach ($name in $captureEnvironment.Keys) {
+              $savedCaptureEnvironment[$name] = @{
+                Present = Test-Path -LiteralPath "Env:$name"
+                Value = [Environment]::GetEnvironmentVariable($name, 'Process')
+              }
+            }
+            try {
+              foreach ($name in $captureEnvironment.Keys) { Set-Item -LiteralPath "Env:$name" -Value $captureEnvironment[$name] }
+              $holderReport = Join-Path $env:RUNNER_TEMP 'agent-exec-capture-holder-control.log'
+              if (Test-Path -LiteralPath $holderReport) { throw 'Holder control report must be fresh.' }
+              node --disable-warning=ExperimentalWarning --import ./scripts/tsx.mjs scripts/test-agent-exec-capture-holder.mts |
+                Tee-Object -FilePath $holderReport
+              if ($LASTEXITCODE -ne 0) { throw 'The native capture-holder control failed.' }
+              if ((Get-Item -LiteralPath $holderReport).Length -gt 16KB) { throw 'Unexpectedly large holder control report.' }
+              $holderLines = @(Get-Content -LiteralPath $holderReport)
+              if ($holderLines.Count -ne 1 -or $holderLines[0] -cnotmatch '^\[agent-exec-capture-holder-control\] (\{.*\})$') {
+                throw 'Expected exactly one capture-holder control receipt.'
+              }
+              $holderControl = $Matches[1] | ConvertFrom-Json
+              $holderCountNames = @('worker', 'broker', 'unknown', 'localReferences', 'loaded', 'brokerRetained',
+                'processBorrowers', 'operationBorrowers', 'otherBorrowers')
+              if ($holderControl.status -cne 'complete' -or $holderControl.generation -cne 'absent' -or
+                  $holderControl.busy -cnotin @('EBUSY', 'EPERM', 'EACCES') -or
+                  $holderControl.holder.status -cne 'leaf-listed' -or $holderControl.holder.leaf -cne 'database' -or
+                  $holderControl.holder.stage -cne 'complete' -or $holderControl.holder.reason -cne 'none' -or
+                  $holderControl.holder.peer -cne 'present' -or
+                  $holderControl.holder.syscall -cne 'unlink' -or $holderControl.holder.worker -ne 1 -or
+                  $holderControl.holder.localReferences -ne 1) {
+                throw 'The native control did not identify and release its actual capture holder.'
+              }
+              $toolFactNames = @('pathPresent', 'digestValid', 'registryMatch', 'regular', 'singleLink',
+                'volume', 'fileId', 'installedIdentity')
+              foreach ($name in $toolFactNames) {
+                if ($holderControl.tool.$name -isnot [bool] -or !$holderControl.tool.$name) {
+                  throw 'The native control did not verify its installed PowerShell identity.'
+                }
+              }
+              if ($holderControl.tool.spelling -cnotin @('exact', 'case-only')) {
+                throw 'The native control did not verify its physical PowerShell spelling.'
+              }
+              foreach ($name in $holderCountNames) {
+                $count = $holderControl.holder.$name
+                if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or $count -gt 9999) {
+                  throw 'Invalid capture-holder control count.'
+                }
+              }
+            } finally {
+              Restore-ComponentCaptureEnvironment $captureEnvironment $savedCaptureEnvironment
             }
           }
           $testPaths = @('src/cli/agent-exec-process.real.test.ts', 'src/process/respawn-child-runner.process.test.ts')
@@ -510,10 +567,12 @@ jobs:
             $nativePreference = $PSNativeCommandUseErrorActionPreference
             try {
               $PSNativeCommandUseErrorActionPreference = $false
+              foreach ($name in $captureEnvironment.Keys) { Set-Item -LiteralPath "Env:$name" -Value $captureEnvironment[$name] }
               pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport"
               $e2eExit = $LASTEXITCODE
             } finally {
               $PSNativeCommandUseErrorActionPreference = $nativePreference
+              Restore-ComponentCaptureEnvironment $captureEnvironment $savedCaptureEnvironment
             }
             # A completed failed case still permits the independent components.
             # Preparation refusal has no fresh case report and must stop here.
