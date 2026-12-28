@@ -152,16 +152,16 @@ jobs:
               throw 'The native control did not identify and release its actual capture holder.'
             }
             $toolFactNames = @('pathPresent', 'digestValid', 'registryMatch', 'regular', 'singleLink',
-            'volume', 'fileId', 'installedIdentity')
-          foreach ($name in $toolFactNames) {
-            if ($holderControl.tool.$name -isnot [bool] -or !$holderControl.tool.$name) {
-              throw 'The native control did not verify its installed PowerShell identity.'
+              'volume', 'fileId', 'installedIdentity')
+            foreach ($name in $toolFactNames) {
+              if ($holderControl.tool.$name -isnot [bool] -or !$holderControl.tool.$name) {
+                throw 'The native control did not verify its installed PowerShell identity.'
+              }
             }
-          }
-          if ($holderControl.tool.spelling -cnotin @('exact', 'case-only')) {
-            throw 'The native control did not verify its physical PowerShell spelling.'
-          }
-          foreach ($name in $holderCountNames) {
+            if ($holderControl.tool.spelling -cnotin @('exact', 'case-only')) {
+              throw 'The native control did not verify its physical PowerShell spelling.'
+            }
+            foreach ($name in $holderCountNames) {
               $count = $holderControl.holder.$name
               if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or $count -gt 9999) {
                 throw 'Invalid capture-holder control count.'
