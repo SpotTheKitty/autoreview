@@ -101,7 +101,18 @@ impl Spool {
     pub fn append_text(
         &mut self,
         kind: TextKind,
+        input: impl Read,
+        observe: impl FnMut(&[u8]),
+    ) -> io::Result<usize> {
+        self.append_text_with_limit(kind, input, usize::MAX, observe)
+    }
+
+    /// Limit the final spool length, including bytes buffered across a UTF-8 boundary.
+    pub fn append_text_with_limit(
+        &mut self,
+        kind: TextKind,
         mut input: impl Read,
+        max_length: usize,
         mut observe: impl FnMut(&[u8]),
     ) -> io::Result<usize> {
         self.file.seek(SeekFrom::Start(self.length as u64))?;
@@ -120,6 +131,11 @@ impl Spool {
                 return Ok(self.length - start);
             }
             let end = carry + n;
+            if end > max_length.saturating_sub(self.length) {
+                return Err(io::Error::other(
+                    "captured text exceeds the review's total prompt capacity",
+                ));
+            }
             let text = match std::str::from_utf8(&buffer[..end]) {
                 Ok(s) => s,
                 Err(e) if e.error_len().is_none() => {
@@ -198,6 +214,23 @@ mod tests {
             spool.digest(),
             <[u8; 32]>::from(Sha256::digest(format!("prefix{text}tail")))
         );
+    }
+
+    #[test]
+    fn prompt_capacity_counts_utf8_carry_and_prior_bytes() {
+        let text = format!("{}界", "x".repeat(65_535));
+        let mut spool = Spool::from_file(tempfile::tempfile().unwrap());
+        spool.append("a").unwrap();
+        let exact = 1 + text.len();
+        let err = spool
+            .append_text_with_limit(TextKind::Source, text.as_bytes(), exact - 1, |_| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("total prompt capacity"));
+        assert_eq!(spool.len(), 65_536);
+        spool
+            .append_text_with_limit(TextKind::Source, "界".as_bytes(), exact, |_| {})
+            .unwrap();
+        assert_eq!(spool.len(), exact);
     }
 
     #[test]

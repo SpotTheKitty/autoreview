@@ -559,6 +559,7 @@ fn check_source(
                 candidate.commit.clone(),
                 opt.base.is_some(),
                 CAPTURE_LIMIT,
+                opt.budget.saturating_mul(opt.max_passes),
             )
             .is_ok_and(|now| {
                 now.evidence.digest() == *evidence_hash
@@ -795,6 +796,7 @@ pub(crate) fn run_with_repository(
                 .unwrap_or_else(|| repo.head_state())?,
             opt.base.is_some(),
             CAPTURE_LIMIT,
+            opt.budget.saturating_mul(opt.max_passes),
         ),
     };
     if let Err(failure) = reviewer::interrupted(signal) {

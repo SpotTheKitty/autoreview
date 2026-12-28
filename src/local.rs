@@ -415,6 +415,7 @@ fn queue_header(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<QueueE
 struct PatchStore {
     spool: Spool,
     remaining: usize,
+    total_prompt_bytes: usize,
 }
 
 impl PatchStore {
@@ -495,8 +496,14 @@ impl PatchStore {
             units.begin(type_change)?;
             if !sensitive && change.ordinary_text() && !mixed.contains(&path) {
                 let start = self.spool.len();
-                self.spool
-                    .append_text(crate::spool::TextKind::Source, &mut units, |_| {})?;
+                // Each ordinary patch byte must appear in at least one prompt. Stop
+                // here when even all allowed passes cannot carry the tracked queues.
+                self.spool.append_text_with_limit(
+                    crate::spool::TextKind::Source,
+                    &mut units,
+                    self.total_prompt_bytes,
+                    |_| {},
+                )?;
                 change.patch = Patch::Spooled(start..self.spool.len());
             } else {
                 // Mixed patches are needed in memory to bind source identities. Charge
@@ -1340,6 +1347,7 @@ pub fn capture(
     base: String,
     explicit: bool,
     limit: usize,
+    total_prompt_bytes: usize,
 ) -> io::Result<Candidate> {
     let projected_autocrlf = repo.projected_autocrlf()?;
     let LocalGit {
@@ -1374,6 +1382,7 @@ pub fn capture(
     let mut patches = PatchStore {
         spool: Spool::new(&repo.root)?,
         remaining: limit,
+        total_prompt_bytes,
     };
     let (staged, mut unstaged) =
         patches.tracked(repo, &dir, &base, &untracked, &mut omitted_tracked, limit)?;
@@ -1652,6 +1661,7 @@ mod tests {
         let mut store = PatchStore {
             spool: Spool::new(root).unwrap(),
             remaining: limit,
+            total_prompt_bytes: usize::MAX,
         };
         let err = store
             .tracked(
@@ -1711,7 +1721,7 @@ mod tests {
             for path in &paths[..staged] {
                 git(root, &["add", "--", path]);
             }
-            let candidate = capture(&repo, head.clone(), false, 8192).unwrap();
+            let candidate = capture(&repo, head.clone(), false, 8192, 32_768).unwrap();
             assert!(candidate.evidence.len() > 8192);
             let mut reader = candidate.evidence.reader().unwrap();
             reader.rewind().unwrap();
@@ -1729,11 +1739,25 @@ mod tests {
                 rest = rest.split_once(&format!("+{path} ")).unwrap().1;
             }
             assert_eq!(candidate.files.len(), 4);
+            if staged == 2 {
+                // Each queue fits separately. Together they exceed what the
+                // requested passes could carry, before any per-pass framing.
+                let err = capture(&repo, head.clone(), false, 8192, 8192)
+                    .err()
+                    .expect("combined ordinary patches must exceed the prompt capacity");
+                assert!(err.to_string().contains("total prompt capacity"));
+            }
         }
         fs::write(root.join("a.txt"), "oversize\n".repeat(1200)).unwrap();
-        assert!(capture(&repo, head.clone(), false, 8192).is_err()); // mixed snapshots remain bounded
+        assert!(capture(&repo, head.clone(), false, 8192, 32_768).is_err()); // mixed snapshots remain bounded
         git(root, &["reset", "-q", "HEAD", "--", "."]);
-        assert!(capture(&repo, head, false, 8192).unwrap().evidence.len() > 8192);
+        assert!(
+            capture(&repo, head, false, 8192, 32_768)
+                .unwrap()
+                .evidence
+                .len()
+                > 8192
+        );
     }
 
     #[test]
@@ -1828,7 +1852,16 @@ mod tests {
         for policy in ["dirty", "all"] {
             ignores(policy);
             assert!(!selected() && strict());
-            assert!(capture(&repo, repo.head_state().unwrap(), false, 1_000_000).is_err());
+            assert!(
+                capture(
+                    &repo,
+                    repo.head_state().unwrap(),
+                    false,
+                    1_000_000,
+                    1_000_000
+                )
+                .is_err()
+            );
         }
         git(&nested, &["commit", "-qam", "new pin"]);
         assert!(!selected());
@@ -1988,9 +2021,9 @@ mod tests {
         git(root, &["commit", "-qm", "base"]);
         let repo = Repository::open(root).unwrap();
         let head = repo.pin("HEAD").unwrap();
-        assert!(capture(&repo, head.clone(), false, 512000).is_err());
+        assert!(capture(&repo, head.clone(), false, 512000, 512000).is_err());
         assert!(
-            capture(&repo, head.clone(), true, 512000)
+            capture(&repo, head.clone(), true, 512000, 512000)
                 .unwrap()
                 .paths
                 .is_empty()
@@ -2003,7 +2036,7 @@ mod tests {
         for path in ["unstaged.js", "mixed.js", "new.js", "readded.js"] {
             fs::write(root.join(path), "// working β\n").unwrap();
         }
-        let result = capture(&repo, head.clone(), false, 512000).unwrap();
+        let result = capture(&repo, head.clone(), false, 512000, 512000).unwrap();
         assert_eq!(result.paths.len(), 5);
         assert_eq!(
             result
@@ -2031,13 +2064,15 @@ mod tests {
 
         git(root, &["config", "diff.custom.textconv", "fixture"]);
         assert_eq!(
-            capture(&repo, head.clone(), false, 512000).unwrap().paths,
+            capture(&repo, head.clone(), false, 512000, 512000)
+                .unwrap()
+                .paths,
             result.paths
         );
         git(root, &["config", "diff.orderFile", "order"]);
-        assert!(capture(&repo, head.clone(), false, 512000).is_err());
+        assert!(capture(&repo, head.clone(), false, 512000, 512000).is_err());
         fs::write(root.join("order"), "staged.js\nmixed.js\nreadded.js\n").unwrap();
-        let ordered = capture(&repo, head, false, 512000).unwrap();
+        let ordered = capture(&repo, head, false, 512000, 512000).unwrap();
         assert_eq!(
             ordered
                 .files

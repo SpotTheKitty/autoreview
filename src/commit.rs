@@ -1578,7 +1578,7 @@ mod tests {
             std::fs::write(root.join("value.js"), "working\n")?;
             let index = std::fs::read(root.join(".git/index"))?;
             let base = repo.pin("HEAD")?;
-            let result = crate::local::capture(&repo, base.clone(), false, 512_000)?;
+            let result = crate::local::capture(&repo, base.clone(), false, 512_000, 512_000)?;
             let record = &result.mixed["value.js"];
             assert_eq!(record.index_removed.get(&1).unwrap(), "base");
             assert_eq!(record.working_removed.get(&1).unwrap(), "staged");
