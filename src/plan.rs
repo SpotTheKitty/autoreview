@@ -730,7 +730,7 @@ mod tests {
             let mut c = candidate(format!("{change}{context}"), file);
             let version = || Version {
                 id: "test".into(),
-                body: Some("content".into()),
+                body: None,
             };
             c.mixed.insert(
                 "mixed.js".into(),
@@ -739,8 +739,8 @@ mod tests {
                     base: version(),
                     index: version(),
                     working: version(),
-                    index_removed: BTreeMap::new(),
-                    working_removed: BTreeMap::new(),
+                    index_removed: Default::default(),
+                    working_removed: Default::default(),
                 },
             );
             c.files.push(FileSpan::new("tail.js", c.evidence.len()));

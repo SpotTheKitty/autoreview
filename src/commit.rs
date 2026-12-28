@@ -15,6 +15,7 @@ pub(crate) use compressed::binary_paths;
 mod tabular;
 #[path = "text_blob.rs"]
 mod text_blob;
+pub(crate) use text_blob::segments;
 #[cfg(any(windows, test))]
 #[path = "windows_guest_git.rs"]
 mod windows_guest_git;
@@ -1438,16 +1439,26 @@ impl Repository {
         observe: impl FnMut(&[u8]),
     ) -> io::Result<()> {
         self.stream(&["cat-file", "blob", oid], None, |input| {
-            if oid.len() == 40 {
-                append_blob::<Sha1>(spool, input, size, oid, observe)
-            } else {
-                append_blob::<Sha256>(spool, input, size, oid, observe)
-            }
+            append_blob(spool, input, size, oid, observe)
         })
     }
 }
 
-fn append_blob<D: Digest>(
+pub(crate) fn append_blob(
+    spool: &mut Spool,
+    input: impl Read,
+    size: usize,
+    oid: &str,
+    observe: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    if oid.len() == 40 {
+        append_blob_with_hash::<Sha1>(spool, input, size, oid, observe)
+    } else {
+        append_blob_with_hash::<Sha256>(spool, input, size, oid, observe)
+    }
+}
+
+fn append_blob_with_hash<D: Digest>(
     spool: &mut Spool,
     input: impl Read,
     size: usize,
@@ -1578,17 +1589,31 @@ mod tests {
             std::fs::write(root.join("value.js"), "working\n")?;
             let index = std::fs::read(root.join(".git/index"))?;
             let base = repo.pin("HEAD")?;
+            let signal = std::sync::atomic::AtomicUsize::new(0);
             let result = crate::local::capture(
                 &repo,
                 base.clone(),
                 false,
                 512_000,
                 512_000,
-                &std::sync::atomic::AtomicUsize::new(0),
+                512_000,
+                &signal,
             )?;
             let record = &result.mixed["value.js"];
-            assert_eq!(record.index_removed.get(&1).unwrap(), "base");
-            assert_eq!(record.working_removed.get(&1).unwrap(), "staged");
+            assert!(
+                record
+                    .index_removed
+                    .row(1, record.base.body.as_ref().unwrap(), &signal)?
+                    .unwrap()
+                    .matches_excerpt(1, "base", &signal)?
+            );
+            assert!(
+                record
+                    .working_removed
+                    .row(1, record.index.body.as_ref().unwrap(), &signal)?
+                    .unwrap()
+                    .matches_excerpt(1, "staged", &signal)?
+            );
             assert_eq!(repo.pin("HEAD")?, base);
             assert_eq!(
                 std::fs::read(root.join(".git/HEAD"))?,

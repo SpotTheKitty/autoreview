@@ -5,7 +5,7 @@ use std::io::{self, Read};
 
 // Deliver every original byte exactly once. Preserve incomplete UTF-8 tails
 // between reads; at EOF the remaining tail consists of invalid source bytes.
-pub(super) fn segments(
+pub(crate) fn segments(
     mut input: impl Read,
     mut visit: impl FnMut(&str, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {

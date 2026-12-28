@@ -559,6 +559,7 @@ fn check_source(
                 candidate.commit.clone(),
                 opt.base.is_some(),
                 CAPTURE_LIMIT,
+                opt.budget,
                 opt.budget.saturating_mul(opt.max_passes),
                 signal,
             )
@@ -567,7 +568,13 @@ fn check_source(
                     && now.paths == candidate.paths
                     && now.omitted == candidate.omitted
                     && now.local_counts == candidate.local_counts
-                    && now.mixed == candidate.mixed
+                    && now.mixed.len() == candidate.mixed.len()
+                    && now.mixed.iter().all(|(name, record)| {
+                        candidate
+                            .mixed
+                            .get(name)
+                            .is_some_and(|prior| record.matches(prior, signal).unwrap_or(false))
+                    })
             }))
         || initial.is_some_and(|snapshot| {
             repo.snapshot(signal, opt.mode == "local").ok().as_deref() != Some(snapshot)
@@ -797,6 +804,7 @@ pub(crate) fn run_with_repository(
                 .unwrap_or_else(|| repo.head_state())?,
             opt.base.is_some(),
             CAPTURE_LIMIT,
+            opt.budget,
             opt.budget.saturating_mul(opt.max_passes),
             signal,
         ),
@@ -1097,13 +1105,19 @@ pub(crate) fn run_with_repository(
             &payload,
             &repo.root,
             paths,
-            &candidate.mixed,
+            verdict::SourceScope {
+                mixed: &candidate.mixed,
+                records,
+                signal,
+            },
             &opt.threshold,
-            records,
             &candidate.single_line_paths,
         ) {
             Ok(report) => reports.push(report),
             Err(_) => {
+                if let Err(f) = reviewer::interrupted(signal) {
+                    return status.failed(f, Some(&usage));
+                }
                 return status.failed(reviewer::Failure::new("invalid_report"), Some(&usage));
             }
         }
