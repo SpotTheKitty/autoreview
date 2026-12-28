@@ -1,13 +1,55 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { withHostedKeychain, withKeychainDomain } from "./macos-keychain.mjs";
+import { inspectKeyringHomes, withHostedKeychain, withKeychainDomain } from "./macos-keychain.mjs";
 import { finishFixture } from "./qualification.mjs";
 
 const home = join("/fixture", "home");
 const fixture = join(home, "fixture.keychain-db");
 const originalSearch = ["/fixture/existing-b.keychain-db", "/fixture/existing-a.keychain-db"];
 const priorDefault = "/fixture/prior-default.keychain-db";
+test("keyring comparisons change only HOME and USERPROFILE and emit classifications", () => {
+  const reviewer = join("/fixture", "reviewer-home");
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: join(home, ".codex") };
+  for (const store of ["keyring", "auto"]) {
+    const calls = [];
+    const run = (file, args, options) => {
+      const active = options.env.HOME;
+      calls.push(active);
+      assert.deepEqual(options.env, { ...env, HOME: active, USERPROFILE: active });
+      assert.equal(options.cwd, home);
+      if (file === "/usr/bin/security") {
+        assert.deepEqual(args, ["default-keychain", "-d", "user"]);
+        return { status: 0, stdout: `"${active === home ? fixture : priorDefault}"\n` };
+      }
+      assert.equal(file, "fixture-codex");
+      assert.deepEqual(args, ["-c", `cli_auth_credentials_store="${store}"`, "login", "status"]);
+      return active === home
+        ? { status: 0, stderr: "API key configured - synthetic-key-suffix\n" }
+        : { status: 1, stderr: "Not logged in\n" };
+    };
+    assert.deepEqual(inspectKeyringHomes("fixture-codex", store, env, reviewer, run), {
+      operator: { default_keychain: "fixture", login: "api-key" },
+      reviewer: { default_keychain: "other", login: "logged-out" },
+    });
+    assert.deepEqual(calls, [home, home, reviewer, reviewer]);
+  }
+});
+
+test("an unset default and failed probes stay distinct from a logged-out result", () => {
+  const env = { HOME: home, USERPROFILE: home, CODEX_HOME: join(home, ".codex") };
+  const run = (file, _args, { env: active }) => {
+    if (file === "/usr/bin/security" && active.HOME === home) {
+      return { status: 1, stdout: "", stderr: "default keychain could not be found" };
+    }
+    return { status: null, stderr: "synthetic private diagnostic" };
+  };
+  assert.deepEqual(inspectKeyringHomes("fixture-codex", "keyring", env, "/fixture/other", run), {
+    operator: { default_keychain: "unset", login: "unknown" },
+    reviewer: { default_keychain: "unknown", login: "unknown" },
+  });
+});
+
 test(
   "macOS keyring smoke refuses before login on a personal or self-hosted machine",
   { skip: process.platform !== "darwin" },
