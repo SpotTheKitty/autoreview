@@ -30,7 +30,7 @@ Set-StrictMode -Version Latest
 $gatewayRevision = if ($SdkPathProbe) {
     'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
 } elseif ($PrebuiltProbe) {
-    '549be1ff8c91a310ea2b034b28d4c833144e19a2'
+    '9ab19dddc235fa656544e91ca7cfcfd150c2ff75'
 } elseif ($CompileProbe) {
     '51b5aea6ab8740cca701894304f44a79f169e20e'
 } elseif ($GitOnly) {
