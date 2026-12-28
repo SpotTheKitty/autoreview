@@ -1646,7 +1646,9 @@ mod tests {
                 git(root, &["add", "--", "mixed.txt"]);
             }
         }
-        let (private, _) = local_git(&repo, &head, true).unwrap();
+        let private = local_git(&repo, &head, true, repo.projected_autocrlf().unwrap())
+            .unwrap()
+            .dir;
         let mut store = PatchStore {
             spool: Spool::new(root).unwrap(),
             remaining: limit,
