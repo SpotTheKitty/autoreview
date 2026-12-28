@@ -58,8 +58,11 @@ try {
   let terminal;
   try {terminal = JSON.parse(readFileSync(status));} catch {throw Error("hosted native review did not publish a status, exit " + run.status);}
   if (run.status !== 0) {
+    const cleanupFailed = engine === "openclaw" && run.stderr.toString().split(/\r?\n/)
+      .includes("OpenClaw could not finish cleanup after the review");
     throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}` +
-      `, reviewer exit ${terminal.reviewer_exit_code}, timed out ${terminal.timed_out}`);
+      `, reviewer exit ${terminal.reviewer_exit_code}, timed out ${terminal.timed_out}` +
+      (cleanupFailed ? ", OpenClaw cleanup failed" : ""));
   }
   assert.equal(terminal.status,"findings"); assert.equal(terminal.report_produced,true);
   if (engine === "openclaw") assert.deepEqual(terminal.effective_models,[model]);

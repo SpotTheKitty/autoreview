@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Identify OpenClaw cleanup failures on stderr and preserve the previous review report.
+
 * Honor the disabled Codex shell tool in the operator profile selected at startup, including named providers and fallback attempts. Changing that profile's effective shell setting invalidates the review before publication.
 
 * Keep reviewer timeouts and interruption responsive while rendering large streamed messages. Output still masks credentials and escapes terminal controls before display.

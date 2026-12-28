@@ -331,6 +331,12 @@ pub fn unset_section(bytes: &[u8], section: &str) -> bool {
             })
     })
 }
+pub fn cleanup_failed(bytes: &[u8]) -> bool {
+    bytes.len() <= engine::OPENCLAW_MAX_OUTPUT_BYTES
+        && serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+            v["ok"] == false && v["status"] == "error" && v["error"]["kind"] == "cleanup"
+        })
+}
 pub fn completion(bytes: &[u8], model: &str, models: &mut Vec<String>) -> io::Result<Vec<u8>> {
     let out = engine::openclaw_completion(bytes, (!model.is_empty()).then_some(model))?;
     if let Some(actual) = out["effective_model"].as_str() {

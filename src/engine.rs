@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 
 pub const AMP_MAX_CHARS: usize = 2_000_000;
+pub const OPENCLAW_MAX_OUTPUT_BYTES: usize = 2_000_000;
 
 fn agent_restrictions(agent: &Value, defaults: bool) -> io::Result<Value> {
     if !agent.is_null() && !agent.is_object() {
@@ -75,7 +76,7 @@ pub fn openclaw_policy(sections: Value) -> io::Result<Value> {
 
 pub fn openclaw_completion(bytes: &[u8], selected: Option<&str>) -> io::Result<Value> {
     let invalid = || io::Error::other("invalid OpenClaw terminal completion");
-    if bytes.len() > 2_000_000 {
+    if bytes.len() > OPENCLAW_MAX_OUTPUT_BYTES {
         return Err(invalid());
     }
     let mut envelope: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;

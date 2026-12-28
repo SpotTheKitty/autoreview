@@ -47,8 +47,14 @@ else {
   if (scenario==="signal") process.kill(process.pid,"SIGTERM");
   if (scenario==="changed") fs.writeFileSync(process.env.FIXTURE_INCLUDE,"{}");
   const report={findings:[],overall_correctness:"patch is correct",overall_explanation:"No defects in scope.",overall_confidence:1,review_completion:"complete"};
-  console.log(JSON.stringify({ok:true,status:"ok",provider:"fixture",model:"reviewer",
-    final:String.fromCharCode(96).repeat(3)+"json\\n"+JSON.stringify(report)+"\\n"+String.fromCharCode(96).repeat(3)}));
+  const envelope={ok:true,status:"ok",provider:"fixture",model:"reviewer",
+    final:String.fromCharCode(96).repeat(3)+"json\\n"+JSON.stringify(report)+"\\n"+String.fromCharCode(96).repeat(3)};
+  if (scenario==="cleanup" || scenario==="other-error") {
+    // agent exec retains the model's final answer when teardown changes its verdict.
+    Object.assign(envelope,{ok:false,status:"error",error:{kind:scenario,message:"private diagnostic canary"}});
+    process.exitCode=1;
+  }
+  console.log(JSON.stringify(envelope));
 }
 `;
   writeFileSync(cli,"#!"+realpathSync(process.execPath)+"\n"+fake);
@@ -63,19 +69,25 @@ else {
   let invocation = run("clean");
   assert.equal(invocation.status,0,invocation.stderr);
   assert.deepEqual(JSON.parse(readFileSync(status)).effective_models,["fixture/reviewer"]);
-  const prior = readFileSync(result);
-  for (const [kind,reason,code] of [["timeout","engine_failed",124],["signal","engine_failed",-15],["changed","configuration_changed",null]]) {
+  // Distinguish a preserved prior artifact from identical JSON emitted again.
+  const saved = Buffer.concat([readFileSync(result),Buffer.from("\n")]);
+  writeFileSync(result,saved);
+  for (const [kind,reason,code] of [["timeout","engine_failed",124],["signal","engine_failed",-15],["changed","configuration_changed",null],
+    ["cleanup","engine_failed",1],["other-error","engine_failed",1]]) {
     invocation=run(kind);
     assert.equal(invocation.status,1,invocation.stderr);
     const terminal=JSON.parse(readFileSync(status));
     assert.equal(terminal.reason,reason);
+    assert.equal(terminal.report_produced,false);
     assert.equal(terminal.reviewer_exit_code,code);
     assert.equal(terminal.timed_out,kind==="timeout");
-    assert.deepEqual(readFileSync(result),prior);
+    assert.deepEqual(readFileSync(result),saved);
+    assert.equal(invocation.stderr.includes("OpenClaw could not finish cleanup"),kind==="cleanup");
+    assert.ok(!invocation.stderr.includes("private diagnostic canary"));
   }
   invocation=run("prep-fail");
   assert.equal(invocation.status,1);
   assert.ok(!existsSync(status));
-  assert.deepEqual(readFileSync(result),prior);
+  assert.deepEqual(readFileSync(result),saved);
   console.log("direct OpenClaw configuration, completion and failure contracts passed");
 } finally {rmSync(root,{recursive:true,force:true});}

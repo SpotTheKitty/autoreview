@@ -885,6 +885,7 @@ impl<'a> Runner<'a> {
             timeout,
             signal,
             match (settings.engine, settings.stream) {
+                (Engine::OpenClaw, _) => Output::OpenClaw,
                 (Engine::Claude, true) => Output::EngineStream("claude"),
                 (Engine::Pi, true) => {
                     let sink = self
@@ -1132,6 +1133,7 @@ pub fn discovered_base(
 
 enum Output<'a> {
     Plain,
+    OpenClaw,
     PiStream(crate::display::StreamSink),
     GitFile(&'a mut File, u64, bool),
     #[cfg(unix)]
@@ -1516,6 +1518,16 @@ fn supervise(
         }
     }
     if let Err(mut failure) = outcome {
+        // agent exec can retain a valid model answer in a failed cleanup envelope.
+        // Keep the exit authoritative and expose only the fixed diagnostic.
+        if matches!(mode, Output::OpenClaw)
+            && failure.reason == "engine_error"
+            && failure.code == Some(1)
+            && read.is_ok()
+            && crate::openclaw::cleanup_failed(&bytes)
+        {
+            eprintln!("OpenClaw could not finish cleanup after the review");
+        }
         // A CLI can emit billable usage before failing or being interrupted.
         // Keep the last valid sample without authorizing its terminal result.
         if let Output::Config(section) = mode {
