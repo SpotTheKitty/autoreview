@@ -38,6 +38,7 @@ const keyringOnly=input[0]==="--keyring-smoke";
 const replayOnly=input[0]==="--replay-smoke";
 const coreOnly=input[0]==="--core-suite";
 const captureOnly=input[0]==="--capture-suite";
+const localInterruptOnly=input[0]==="--local-interrupt-smoke";
 const tabularOnly=input[0]==="--tabular-smoke";
 const streamOnly=input[0]==="--stream-smoke";
 const unbornOnly=input[0]==="--unborn-smoke";
@@ -55,7 +56,7 @@ const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || keyringOnly || replayOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || keyringOnly || replayOnly || coreOnly || captureOnly || localInterruptOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
 let npmCacheRoot;
 if (smoke && input[0] === "--npm-cache") {
   input.shift();
@@ -445,7 +446,45 @@ try {
   const checkImages = () => qualifyBranchImages({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkDeletedBinary = () => qualifyDeletedBinary({root,home,runGit,review,oracles,releases,requests:()=>requests,bind:ids=>{deletedBinaryIdentities=ids;}});
   const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests,jsonPath});
+  const checkLocalInterrupt = async () => {
+    const fixture = join(root, "paused-local-diff");
+    mkdirSync(fixture);
+    const git = (...args) => runGit("-C", fixture, ...args);
+    git("init", "--template=", "-b", "main");
+    for (const file of ["staged.txt", "working.txt"]) writeFileSync(join(fixture, file), "base\n");
+    git("add", "."); git("commit", "-qm", "base");
+    const source = "ordinary changed line\n".repeat(12_000);
+    for (const file of ["staged.txt", "working.txt"]) writeFileSync(join(fixture, file), source);
+    git("add", "staged.txt");
+    const indexPath = join(fixture, ".git", "index");
+    const index = readFileSync(indexPath);
+    const human = join(root, "previous-local-report.txt");
+    const prior = existsSync(jsonPath) ? readFileSync(jsonPath) : Buffer.from("{}\n");
+    writeFileSync(jsonPath, prior);
+    writeFileSync(human, "prior report\n");
+    for (const layer of ["staged", "working"]) {
+      const before = requests;
+      const run = await review("local-" + layer + "-interrupt", ["--output", human],
+        win ? "SIGBREAK" : "SIGINT", ["--mode", "local"], fixture);
+      assert.equal(run.code, 130, run.diagnostic);
+      assert.equal(run.status.reason, "interrupted");
+      assert.equal(run.status.report_produced, false);
+      assert.equal(requests, before);
+      assert.equal(readFileSync(human, "utf8"), "prior report\n");
+      assert.deepEqual(readFileSync(jsonPath), prior);
+      assert.deepEqual(readFileSync(indexPath), index);
+      for (const file of ["staged.txt", "working.txt"]) assert.equal(readFileSync(join(fixture, file), "utf8"), source);
+      const marker = readFileSync(ready, "utf8");
+      assert.match(marker, /^\d+ \d+$/, "paused diff producer resumed before cancellation");
+      for (const pid of marker.split(" ").map(Number)) {
+        assert.throws(() => process.kill(pid, 0), {code:"ESRCH"}, "owned Git process survived cancellation");
+      }
+    }
+    console.log(JSON.stringify({local_diff_interrupt:["staged","working"], bytes_before_pause:102400,
+      owned_producers_reaped:true, prior_outputs_preserved:true}));
+  };
   const checkCapture = async () => {
+    await checkLocalInterrupt();
     await checkCompressed();
     await checkTabular();
     await checkUnborn();
@@ -563,7 +602,7 @@ try {
     if (stage) assert.ok(stage.stdout_delivered_to_display,"stalled row did not reach the display");
     console.log(JSON.stringify({stalled_output_descendant_ms:run.descendantMs}));
   }
-  if (sparseOnly) { await checkSparse(); } else if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (localInterruptOnly) { await checkLocalInterrupt(); } else if (sparseOnly) { await checkSparse(); } else if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkModelRetries();

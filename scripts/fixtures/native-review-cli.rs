@@ -170,7 +170,27 @@ fn main() {
         interrupt_in_private_console(&args);
     }
     if exe.file_stem().unwrap() == "git" {
-        if fs::read_to_string(env!("TEST_BEHAVIOR")).is_ok_and(|b| b == "capture-interrupt")
+        let mode = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap_or_default();
+        if args.iter().any(|a| a == "--patch") && args.iter().any(|a| a == "--numstat")
+            && (mode == "local-staged-interrupt" && args.iter().any(|a| a == "--cached")
+                || mode == "local-working-interrupt" && !args.iter().any(|a| a == "--cached"))
+        {
+            // The operator signals only the reviewer. Keep an actual Git diff
+            // and its writer alive after enough ordinary bytes have reached the pipe.
+            let mut producer = Command::new(env!("TEST_GIT")).args(&args)
+                .stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let mut pipe = producer.stdout.take().unwrap();
+            let mut sink = io::stdout().lock();
+            let size = 100 * 1024;
+            assert_eq!(io::copy(&mut (&mut pipe).take(size), &mut sink).unwrap(), size);
+            sink.flush().unwrap();
+            fs::write(env!("TEST_READY"), format!("{} {}", std::process::id(), producer.id())).unwrap();
+            thread::sleep(Duration::from_secs(20));
+            fs::write(env!("TEST_READY"), "producer resumed").unwrap();
+            io::copy(&mut pipe, &mut sink).unwrap();
+            std::process::exit(producer.wait().unwrap().code().unwrap_or(1));
+        }
+        if mode == "capture-interrupt"
             && args.windows(2).any(|pair| pair[0] == "cat-file" && pair[1] == "blob")
         {
             fs::write(env!("TEST_READY"), "reading committed archive").unwrap();
