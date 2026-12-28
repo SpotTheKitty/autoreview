@@ -561,7 +561,39 @@ impl<'a> Runner<'a> {
         true
     }
 
-    pub fn select_logged_out_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
+    pub fn prepare_codex_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
+        self.select_logged_out_route(signal)?;
+        if self
+            .codex_login
+            .as_ref()
+            .is_some_and(codex_login::Login::uses_external_home)
+        {
+            // Status may select a private provider. Only the surviving keyring route
+            // needs the upstream thread-start acknowledgement before review input.
+            let home = tempfile::tempdir_in(self.runtime.path())
+                .map_err(|_| Failure::new("runtime_error"))?;
+            let mut cmd = self.command();
+            cmd.env("CODEX_HOME", home.path()).args(["exec", "--help"]);
+            let output = supervise(
+                cmd,
+                self.runtime.path(),
+                Duration::from_secs(15),
+                signal,
+                Output::Plain,
+            )?;
+            if !String::from_utf8_lossy(&output).lines().any(|line| {
+                line.split_ascii_whitespace().next() == Some("--ignore-user-instructions")
+            }) {
+                eprintln!(
+                    "Codex keyring and auto reviews require codex exec --ignore-user-instructions. Select an approved file-backed login or explicitly configure a review provider."
+                );
+                return Err(Failure::new("codex_home_instructions_unsupported"));
+            }
+        }
+        Ok(())
+    }
+
+    fn select_logged_out_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
         if self.pending_codex_provider.is_none() {
             return Ok(());
         }
@@ -1005,8 +1037,15 @@ impl<'a> Runner<'a> {
             }
             cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
         }
+        cmd.arg("exec");
+        if self
+            .codex_login
+            .as_ref()
+            .is_some_and(codex_login::Login::uses_external_home)
+        {
+            cmd.arg("--ignore-user-instructions");
+        }
         cmd.args([
-            "exec",
             "--json",
             "--ignore-user-config",
             "--ignore-rules",

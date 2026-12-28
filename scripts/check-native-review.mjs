@@ -415,7 +415,7 @@ try {
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
-  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests,shim,
+  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,vendor,requests:()=>requests,shim,
     proxyUrl:"http://fixture-user:fixture-proxy-token@127.0.0.1:"+server.address().port});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
