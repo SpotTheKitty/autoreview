@@ -223,7 +223,11 @@ pub fn status_policies(
     // Status uses Git's last path registration. A repeated subsection can
     // reassign its old path; URL attribution above still rejects ambiguity.
     for (name, field, value) in module_fields(&modules)? {
-        if !matches!(field, "path" | "ignore") {
+        // Match Git's check_submodule_name before registering the status path.
+        if name.is_empty()
+            || name.split(['/', '\\']).any(|part| part == "..")
+            || !matches!(field, "path" | "ignore")
+        {
             continue;
         }
         let value = value.ok_or_else(|| io::Error::other("missing .gitmodules status value"))?;

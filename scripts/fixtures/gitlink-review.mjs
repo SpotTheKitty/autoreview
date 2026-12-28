@@ -26,9 +26,20 @@ with m["capture_storage"](root):
 // Read the actual Codex request at the provider boundary. Other prompts, Git
 // patch headers, and source text cannot stand in for an old/new pin record.
 export function inspectGitlink(kind, request, state, good, bad, finding) {
-  const prompt = request.input
+  const messages = request.input
     .flatMap((item) => Array.isArray(item.content) ? item.content : [])
-    .find((item) => item.type === "input_text" && item.text.includes("# Gitlink Pin Changes"))?.text;
+    .filter((item) => item.type === "input_text").map((item) => item.text);
+  if (kind === "gitlink-hidden-untracked" || kind === "gitlink-empty-local") {
+    const input = messages.join("\n");
+    assert.ok(!input.includes(upstreamMarker) && !input.includes(link + "/untracked.txt"));
+    if (kind === "gitlink-empty-local") {
+      assert.ok(input.includes("Zero selected changes"));
+      return good;
+    }
+    assert.ok(input.includes("-  return total >= 100;") && input.includes("+  return total > 100;"));
+    return bad;
+  }
+  const prompt = messages.find((text) => text.includes("# Gitlink Pin Changes"));
   assert.ok(prompt, kind + " must deliver a gitlink manifest");
   const lines = prompt.split("\n");
   const rows = lines
@@ -85,7 +96,10 @@ export async function qualifyGitlinks({ root, runGit, review, requests, jsonPath
   }
   nested("checkout", "-q", "--detach", pins[0]);
   mapping(oldUrl);
-  git("add", ".gitmodules");
+  const discount = join(repo, "discount.js");
+  const threshold = "export function discounted(total) {\n  // Include exactly 100.\n  return total >= 100;\n}\n";
+  writeFileSync(discount, threshold);
+  git("add", ".gitmodules", "discount.js");
   setPin(pins[0]);
   git("commit", "-qm", "establish the superproject pin");
   const base = git("rev-parse", "HEAD");
@@ -156,6 +170,7 @@ export async function qualifyGitlinks({ root, runGit, review, requests, jsonPath
       const calls = requests();
       const result = await review("gitlink-refused", [], false, ["--mode", mode], repo);
       assert.notEqual(result.code, 0, result.diagnostic);
+      assert.match(result.diagnostic, pattern);
       assert.equal(requests(), calls, "refused local evidence reached the reviewer");
       assert.deepEqual(readFileSync(jsonPath), prior);
     };
@@ -166,8 +181,17 @@ export async function qualifyGitlinks({ root, runGit, review, requests, jsonPath
     await refuses(/uncommitted submodule contents/, "auto");
     nested("reset", "--hard", pins[1]);
     const untracked = join(dependency, "untracked.txt");
-    writeFileSync(untracked, "local to dependency\n");
+    writeFileSync(untracked, upstreamMarker + " untracked\n");
     await refuses(/uncommitted submodule contents/, "local");
+    nested("config", "status.showUntrackedFiles", "no");
+    await refuses(/no local changes to review/, "local");
+    await checkedReview("gitlink-empty-local", ["--mode", "local", "--base", "HEAD"], 0, "scoped-clean");
+    writeFileSync(discount, threshold.replace(">= 100", "> 100"));
+    await checkedReview("gitlink-hidden-untracked", ["--mode", "local"], 1, "findings");
+    assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings.map((f) => f.code_location),
+      [{ file_path: "discount.js", line: 3 }]);
+    git("restore", "--", "discount.js");
+    nested("config", "--unset", "status.showUntrackedFiles");
     git("checkout", "-qb", "submodule-visibility");
     // With -uno, Git status hides an untracked-only nested change by default.
     // Explicit local admission still rejects that worktree, even under ignore=all.

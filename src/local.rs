@@ -919,8 +919,8 @@ pub(crate) fn snapshot_index(repo: &Repository, head: &str) -> io::Result<TempDi
     Ok(prepare_index(repo, head, false)?.0)
 }
 
-// Automatic selection follows Git status. Explicit evidence capture always
-// inspects the complete nested worktree and refuses unbundled changes.
+// Automatic selection follows the parent's submodule ignore settings. Explicit
+// evidence requires clean child contents as reported by --ignore-submodules=none.
 #[derive(Clone, Copy)]
 enum DirtyCheck {
     Auto,
@@ -950,24 +950,17 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
 fn nested_shows_untracked(repo: &Repository) -> io::Result<bool> {
     // Git runs nested status without -u when the parent requests untracked
     // contents. Only then does the child's own status default apply.
-    match repo
-        .read(
-            &[
-                "config",
-                "--includes",
-                "--null",
-                "--default",
-                "normal",
-                "--get",
-                "status.showUntrackedFiles",
-            ],
+    let key = "status.showUntrackedFiles";
+    let read = |option: &str| {
+        repo.read(
+            &["config", "--includes", option, "--null", "--get", key],
             32,
-        )?
-        .as_slice()
-    {
+        )
+    };
+    match read("--default=normal")?.as_slice() {
         b"no\0" => Ok(false),
         b"normal\0" | b"all\0" => Ok(true),
-        _ => Err(io::Error::other("invalid Git untracked files mode")),
+        _ => Ok(read("--type=bool")? == b"true\0"),
     }
 }
 
@@ -976,9 +969,11 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
     let head = repo.head_state()?;
     let local = local_git(repo, &head, false)?;
     let show_untracked = match check {
-        DirtyCheck::Nested { untracked: true } => nested_shows_untracked(repo)?,
+        DirtyCheck::Nested { untracked: true } | DirtyCheck::Evidence => {
+            nested_shows_untracked(repo)?
+        }
         DirtyCheck::Nested { untracked: false } => false,
-        DirtyCheck::Auto | DirtyCheck::Evidence => true,
+        DirtyCheck::Auto => true,
     };
     if show_untracked
         && !repo
@@ -1447,7 +1442,34 @@ mod tests {
         ignores("none");
         assert!(selected());
         git(&nested, &["config", "status.showUntrackedFiles", "no"]);
-        assert!(!selected() && strict());
+        assert!(!selected() && !strict());
+        fs::write(nested.join("tracked"), "child edit\n").unwrap();
+        for staged in [false, true] {
+            if staged {
+                git(&nested, &["add", "tracked"]);
+            }
+            for policy in ["none", "untracked", "dirty", "all"] {
+                ignores(policy);
+                assert!(strict());
+            }
+        }
+        git(&nested, &["reset", "--hard", "HEAD"]);
+        let child = repo.nested_link("dep").unwrap().unwrap();
+        for (value, expected) in [
+            ("off", false),
+            ("false", false),
+            ("yes", true),
+            ("true", true),
+        ] {
+            git(&nested, &["config", "status.showUntrackedFiles", value]);
+            assert_eq!(nested_shows_untracked(&child).unwrap(), expected);
+        }
+        git(&nested, &["config", "--unset", "status.showUntrackedFiles"]);
+        let config = nested.join(".git/config");
+        let mut declared = fs::read_to_string(&config).unwrap();
+        declared.push_str("\n[status]\nshowUntrackedFiles\n");
+        fs::write(config, declared).unwrap();
+        assert!(nested_shows_untracked(&child).unwrap());
         git(&nested, &["config", "--unset", "status.showUntrackedFiles"]);
         ignores("untracked");
         assert!(!selected() && strict());
@@ -1491,7 +1513,7 @@ mod tests {
         ignores("none");
         assert!(selected());
         git(root, &["sparse-checkout", "disable"]);
-        let visible = "[submodule \"alpha\"]\npath=dep\nignore=none\n";
+        let visible = "[submodule \"libs/api..v2\"]\npath=dep\nignore=none\n";
         let hidden = "[submodule \"zulu\"]\npath=dep\nignore=dirty\n";
         for (first, last, dirty) in [(visible, hidden, false), (hidden, visible, true)] {
             fs::write(root.join(".gitmodules"), format!("{first}{last}")).unwrap();
@@ -1499,6 +1521,13 @@ mod tests {
             assert_eq!(selected(), dirty);
             assert!(strict());
         }
+        fs::write(
+            root.join(".gitmodules"),
+            format!("{visible}[submodule \"\"]\npath=dep\nignore=dirty\n"),
+        )
+        .unwrap();
+        git(root, &["commit", "-qam", "unnamed section"]);
+        assert!(selected());
     }
 
     #[test]
