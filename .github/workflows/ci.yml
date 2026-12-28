@@ -200,10 +200,9 @@ jobs:
           timed() {
             local label=$1 start=$SECONDS status=0
             shift
-            if [[ "$RUNNER_OS" != macOS ]]; then "$@"; return; fi
-            echo "macOS qualification start: $label"
+            echo "$RUNNER_OS qualification start: $label"
             "$@" || status=$?
-            echo "macOS qualification end: $label exit=$status elapsed=$((SECONDS-start))s"
+            echo "$RUNNER_OS qualification end: $label exit=$status elapsed=$((SECONDS-start))s"
             return "$status"
           }
           join_rust_tests() {
@@ -291,22 +290,17 @@ jobs:
             wait "$capture_pid" || capture_exit=$?
             capture_pid=""
           }
-          # On Linux x64, core overlaps Brew. As soon as Brew finishes, capture
-          # takes its place. Join core before starting another foreground fixture.
-          core_exit=""
-          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
-            run_core &
-            core_pid=$!
-          else
-            start_capture
-          fi
+          start_capture
           brew_exit=0
           if [[ "$RUNNER_OS" != Windows ]]; then
             timed homebrew bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)" || brew_exit=$?
           fi
-          if [[ -n "$core_pid" ]]; then
-            start_capture
-            join_core
+          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
+            # Capture takes longer than core on this runner. Reuse Brew's slot
+            # for core and release capture's slot before starting the operator.
+            run_core &
+            core_pid=$!
+            join_capture
           fi
           claude=target/qualification-installed/claude
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -360,7 +354,7 @@ jobs:
           timed auth-fallback node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback || auth_exit=$?
           if [[ -n "$core_pid" ]]; then
             join_core
-          elif [[ -z "$core_exit" ]]; then
+          else
             core_exit=0
             run_core || core_exit=$?
           fi
