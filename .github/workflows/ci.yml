@@ -196,6 +196,7 @@ jobs:
           capture_pid=""
           core_pid=""
           rust_pid=""
+          guest_pid=""
           timed() {
             local label=$1 start=$SECONDS status=0
             shift
@@ -213,8 +214,17 @@ jobs:
               echo "rust_test_exit=$status" >> "$GITHUB_OUTPUT"
             fi
           }
+          join_guest() {
+            if [[ -n "$guest_pid" ]]; then
+              local status=0
+              wait "$guest_pid" || status=$?
+              guest_pid=""
+              echo "posix_guest_exit=$status" >> "$GITHUB_OUTPUT"
+            fi
+          }
           cleanup() {
             join_rust_tests
+            join_guest
             # Both suites use the extracted archive until their children have exited.
             if [[ -n "$core_pid" ]]; then wait "$core_pid" || true; fi
             if [[ -n "$capture_pid" ]]; then wait "$capture_pid" || true; fi
@@ -249,7 +259,15 @@ jobs:
           source scripts/prepare-ci-codex.sh
           timed codex node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
           join_rust_tests
-          node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
+          # Both checks read the built binary. The guests use private repositories
+          # and need neither the installed packages nor the Cargo intermediates.
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == X64 ]]; then
+            echo "posix_guest_started=true" >> "$GITHUB_OUTPUT"
+            timed posix-guests bash scripts/check-posix-guests.sh serial &
+            guest_pid=$!
+          fi
+          timed packages node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
+          join_guest
           echo "archives_ready=true" >> "$GITHUB_OUTPUT"
           archives=(target/distribution/autoreview-*.tar.gz)
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
@@ -370,25 +388,17 @@ jobs:
         # Upload and attestation below still require every qualification to pass.
         if: "!cancelled() && runner.os != 'Windows' && steps.reference.outcome == 'success'"
         shell: bash
+        env:
+          GUEST_STARTED: ${{ steps.reviewers.outputs.posix_guest_started }}
+          GUEST_EXIT: ${{ steps.reviewers.outputs.posix_guest_exit }}
         run: |
-          # Each suite owns its repository and handoff directory. Join every
-          # child so a passing comparison cannot hide another suite's failure.
-          pids=()
-          for ref in target/qualification-reference target/qualification-current; do
-            node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview &
-            pids+=("$!")
-          done
-          node scripts/check-guest-cli.mjs target/release/autoreview &
-          pids+=("$!")
-          suites=(v0.9.1 v0.12.0 guest-cli)
-          result=0
-          for i in "${!pids[@]}"; do
-            status=0
-            wait "${pids[i]}" || status=$?
-            echo "POSIX guest ${suites[i]} exit=$status"
-            if (( status != 0 )); then result=1; fi
-          done
-          exit "$result"
+          if [[ "$GUEST_STARTED" == true ]]; then
+            echo "Recorded POSIX guest exit=${GUEST_EXIT:-missing}"
+            [[ "$GUEST_EXIT" == 0 ]]
+          else
+            # Also covers an Intel setup failure before package qualification.
+            bash scripts/check-posix-guests.sh parallel
+          fi
       - name: Measure near-limit handoff RSS and elapsed time
         if: "!cancelled() && matrix.os == 'ubuntu-24.04' && steps.reference.outcome == 'success'"
         run: node scripts/measure-handoff.mjs target/release/autoreview
