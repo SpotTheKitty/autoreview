@@ -476,9 +476,24 @@ try {
       for (const file of ["staged.txt", "working.txt"]) assert.equal(readFileSync(join(fixture, file), "utf8"), source);
       const marker = readFileSync(ready, "utf8");
       assert.match(marker, /^\d+ \d+$/, "paused diff producer resumed before cancellation");
-      for (const pid of marker.split(" ").map(Number)) {
-        assert.throws(() => process.kill(pid, 0), {code:"ESRCH"}, "owned Git process survived cancellation");
-      }
+      const [wrapper, producer] = marker.split(" ").map(Number);
+      const exited = (pid, allowZombie) => {
+        try {
+          process.kill(pid, 0);
+          if (allowZombie && process.platform === "linux") {
+            // The wrapper and Git die together. Linux init may not yet have
+            // collected the orphan's exit record; only accept a terminal state.
+            const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+            return /^[ZX] /.test(stat.slice(stat.lastIndexOf(")") + 2));
+          }
+          return false;
+        } catch (e) {
+          if (e.code === "ESRCH" || (allowZombie && process.platform === "linux" && e.code === "ENOENT")) return true;
+          throw e;
+        }
+      };
+      for (let i = 0; i < 40 && !(exited(wrapper, false) && exited(producer, true)); i++) await delay(25);
+      assert.ok(exited(wrapper, false) && exited(producer, true), "an owned Git producer survived cancellation");
     }
     console.log(JSON.stringify({local_diff_interrupt:["staged","working"], bytes_before_pause:102400,
       owned_producers_reaped:true, prior_outputs_preserved:true}));

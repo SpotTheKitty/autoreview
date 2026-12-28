@@ -44,10 +44,13 @@ pub(super) fn git_stream<T: Send>(
         })();
         // Close the owned producers before the scoped reader is joined, including
         // on a parse error while another Git process still holds the write end.
-        crate::reviewer::stop_owned_group(&mut *child)?;
-        let status = child.inner_mut().wait()?;
+        let finished =
+            crate::reviewer::stop_owned_group(&mut *child).and_then(|()| child.inner_mut().wait());
         super::capture_active(signal)?;
+        // A reader can reject the patch before Git observes its closed pipe.
+        // Reap the producer above and retain the original admission diagnostic.
         let value = result?;
+        let status = finished?;
         if !status.success() {
             return Err(io::Error::other(format!("git diff failed ({status})")));
         }
