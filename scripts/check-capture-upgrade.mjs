@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const revisions = {
   tagged: "4c846a0888237bb5d255af8c4f21b62acf30b82e", // OpenClaw v2026.12.22
-  candidate: "7bdf0fa1ea3f66149b94f8aefeafcb57e823ddd3",
+  candidate: "bc7b29edb53ae1596c9cd840a22e3d39d9530fde",
 };
 const [tagged, candidate] = process.argv.slice(2).map(p => fs.realpathSync.native(p));
 assert.ok(tagged && candidate && tagged !== candidate, "expected the tagged and candidate checkouts");
