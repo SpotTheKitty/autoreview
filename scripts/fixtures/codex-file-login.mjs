@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertShellToolsDisabled } from "./qualification.mjs";
 
@@ -81,7 +81,7 @@ export async function loginEndpoints(req, res, state) {
   return false;
 }
 
-export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, requests, shim, proxyUrl }) {
+export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, vendor, requests, shim, proxyUrl }) {
   const external = join(home, ".codex");
   mkdirSync(external);
   const auth = join(external, "auth.json"),
@@ -219,18 +219,32 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     const namespaceConfig = (store) => writeFileSync(config,
       `cli_auth_credentials_store="${store}"\nmodel_provider="fixture-config-must-be-ignored"\n`);
     const beforePolicy = state.policy;
+    const help = execFileSync(vendor, ["exec", "--help"], {
+      env: { ...env, CODEX_HOME: home, CODEX_API_KEY: "" }, encoding: "utf8", timeout: 15000,
+    });
+    const supportsOmission = /^\s*--ignore-user-instructions(?:\s|$)/m.test(help);
+    const ready = join(dirname(home), "ready");
     for (const store of ["keyring", "auto"]) {
       namespaceConfig(store);
       for (const withKey of [true, false]) {
         if (withKey) env.CODEX_API_KEY = "fixture";
         else delete env.CODEX_API_KEY;
         const before = requests();
-        // The launcher verifies Codex's namespace and options, then stops at
-        // the keychain boundary. Qualification never opens a host keychain.
+        // A supported launcher stops at the keychain boundary in this fixture.
+        // Stock Codex must be refused before its review command receives input.
+        rmSync(ready, { force: true });
+        const previous = readFileSync(jsonPath);
         result = await review(`login-namespace-${store}-${withKey ? "key" : "saved"}`);
         assert.notEqual(result.code, 0);
-        assert.equal(readFileSync(join(dirname(home), "ready"), "utf8"), store);
+        if (supportsOmission) {
+          assert.equal(readFileSync(ready, "utf8"), store);
+        } else {
+          assert.equal(result.status.reason, "codex_home_instructions_unsupported");
+          assert.match(result.diagnostic, /--ignore-user-instructions/);
+          assert.equal(existsSync(ready), false);
+        }
         assert.equal(requests(), before);
+        assert.deepEqual(readFileSync(jsonPath), previous);
       }
     }
     namespaceConfig("ephemeral");
@@ -295,6 +309,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         ephemeral_exec: true,
         isolated_ephemeral_requests: ephemeralRequests,
         keyring_and_auto_launch_contract: true,
+        keyring_and_auto_capability: supportsOmission,
         os: process.platform,
       }),
     );

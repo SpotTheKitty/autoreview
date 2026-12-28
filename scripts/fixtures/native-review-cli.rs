@@ -225,7 +225,8 @@ fn main() {
     };
     // On Linux the production preflight runs the selected installation in the
     // minimal sandbox. Qualify the real installed executable at its own path.
-    if behavior.starts_with("login-") && !args.iter().any(|a| a == "exec") {
+    let exec_help = args.len() == 2 && args[0] == "exec" && args[1] == "--help";
+    if exec_help || (behavior.starts_with("login-") && !args.iter().any(|a| a == "exec")) {
         let home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(!home.join("auth.json").exists(), "credentialed Codex preflight");
         assert!(!home.join("config.toml").exists(), "configured Codex preflight");
@@ -244,7 +245,7 @@ fn main() {
         log.write_all(&observed.stderr).unwrap();
         std::process::exit(observed.status.code().unwrap_or(1));
     }
-    if !args.iter().any(|a| a == "exec") {
+    if exec_help || !args.iter().any(|a| a == "exec") {
         fs::write(env!("TEST_DIAG"), "preflight").unwrap();
         let status = vendor_command()
             .args(args)
@@ -254,6 +255,12 @@ fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
     fs::write(env!("TEST_DIAG"), "exec").unwrap();
+    if behavior.starts_with("login-file") || behavior == "login-subscription" {
+        assert!(!args.iter().any(|a| a == "--ignore-user-instructions"));
+    }
+    if behavior.starts_with("os-keyring-") {
+        assert!(args.iter().any(|a| a == "--ignore-user-instructions"));
+    }
     if behavior.starts_with("login-file") || behavior == "login-subscription" || behavior.ends_with("-saved") {
         assert!(env::var_os("CODEX_API_KEY").is_none());
     } else { assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture"); }
@@ -278,7 +285,9 @@ fn main() {
             let flag = format!("{key}=\"{quoted}\"");
             assert!(args.iter().any(|arg| arg == flag.as_str()));
         }
-        if matches!(store, "keyring" | "auto") {
+        let external_home = matches!(store, "keyring" | "auto");
+        assert_eq!(args.iter().any(|a| a == "--ignore-user-instructions"), external_home);
+        if external_home {
             assert_eq!(active, external);
             fs::write(env!("TEST_READY"), store).unwrap();
             std::process::exit(1);
