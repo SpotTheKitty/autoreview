@@ -733,7 +733,12 @@ struct LocalGit {
 
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
-fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<LocalGit> {
+fn local_git(
+    repo: &Repository,
+    base: &str,
+    for_capture: bool,
+    projected_autocrlf: Option<&str>,
+) -> io::Result<LocalGit> {
     let keys = repo.read(
         &["config", "--includes", "--name-only", "--null", "--list"],
         1_000_000,
@@ -757,7 +762,11 @@ fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<Loc
         let (section, field) = key.split_once('.').expect("built-in Git config key");
         writeln!(config, "[{section}]\n\t{field} = {}", quote_config(value))
     };
-    setting("core.autocrlf", &repo.autocrlf()?)?;
+    let autocrlf = match projected_autocrlf {
+        Some(value) => value,
+        None => repo.autocrlf(None)?.unwrap_or("false"),
+    };
+    setting("core.autocrlf", autocrlf)?;
     let mut sparse = false;
     for key in [
         "core.bigfilethreshold",
@@ -947,15 +956,20 @@ enum DirtyCheck {
     Evidence,
 }
 
-fn dirty_link(repo: &Repository, rel: &str, check: DirtyCheck) -> io::Result<bool> {
+fn dirty_link(
+    repo: &Repository,
+    rel: &str,
+    check: DirtyCheck,
+    projected_autocrlf: Option<&str>,
+) -> io::Result<bool> {
     if !crate::path_policy::canonical(rel) {
         return Err(io::Error::other("invalid tracked gitlink path"));
     }
     let path = repo.root.join(rel);
     match path.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => repo
-            .nested_link(rel)?
-            .map_or(Ok(false), |nested| check_dirty(&nested, check)),
+        Ok(meta) if meta.is_dir() => repo.nested_link(rel)?.map_or(Ok(false), |nested| {
+            check_dirty(&nested, check, projected_autocrlf)
+        }),
         Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -963,7 +977,7 @@ fn dirty_link(repo: &Repository, rel: &str, check: DirtyCheck) -> io::Result<boo
 }
 
 pub fn dirty(repo: &Repository) -> io::Result<bool> {
-    check_dirty(repo, DirtyCheck::Auto)
+    check_dirty(repo, DirtyCheck::Auto, repo.projected_autocrlf()?)
 }
 
 // Git validates every status/diff declaration, even for a repository without
@@ -1001,10 +1015,14 @@ fn nested_shows_untracked(repo: &Repository) -> io::Result<bool> {
     )
 }
 
-fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
+fn check_dirty(
+    repo: &Repository,
+    check: DirtyCheck,
+    projected_autocrlf: Option<&str>,
+) -> io::Result<bool> {
     use crate::gitlink::Ignore;
     let head = repo.head_state()?;
-    let local = local_git(repo, &head, false)?;
+    let local = local_git(repo, &head, false, projected_autocrlf)?;
     let show_untracked = match check {
         DirtyCheck::Nested { untracked: true } | DirtyCheck::Evidence => local.show_untracked,
         DirtyCheck::Nested { untracked: false } => false,
@@ -1072,7 +1090,7 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
             },
             None => DirtyCheck::Evidence,
         };
-        if dirty_link(repo, &rel, nested)? {
+        if dirty_link(repo, &rel, nested, projected_autocrlf)? {
             return Ok(true);
         }
     }
@@ -1157,15 +1175,16 @@ pub fn capture(
     explicit: bool,
     limit: usize,
 ) -> io::Result<Candidate> {
+    let projected_autocrlf = repo.projected_autocrlf()?;
     let LocalGit {
         dir: tmp, links, ..
-    } = local_git(repo, &base, true)?;
+    } = local_git(repo, &base, true, projected_autocrlf)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     let mut omitted_tracked = BTreeSet::new();
     // Inspect nested contents through their own private indexes. Parent Git
     // captures only pointer transitions, so its diff never runs nested filters.
     for rel in links {
-        if dirty_link(repo, &rel, DirtyCheck::Evidence)? {
+        if dirty_link(repo, &rel, DirtyCheck::Evidence, projected_autocrlf)? {
             if crate::path_policy::sensitive(&rel, true, false) {
                 omitted_tracked.insert(rel);
             } else {
@@ -1454,6 +1473,7 @@ mod tests {
         fs::create_dir(&nested).unwrap();
         for repo in [root, &nested] {
             git(repo, &["init", "-q", "--template="]);
+            git(repo, &["config", "core.autocrlf", "false"]);
         }
         fs::write(nested.join("tracked"), "base\n").unwrap();
         git(&nested, &["add", "tracked"]);
@@ -1471,7 +1491,14 @@ mod tests {
             )
         };
         let selected = || dirty(&repo).unwrap();
-        let strict = || check_dirty(&repo, DirtyCheck::Evidence).unwrap();
+        let strict = || {
+            check_dirty(
+                &repo,
+                DirtyCheck::Evidence,
+                repo.projected_autocrlf().unwrap(),
+            )
+            .unwrap()
+        };
 
         fs::write(nested.join("new"), "untracked\n").unwrap();
         assert!(!selected() && strict());
@@ -1520,7 +1547,11 @@ mod tests {
             git(&nested, &["config", "--unset-all", key]);
         }
         ignores("untracked");
-        assert!(!selected() && strict());
+        assert!(!selected(), "auto status should ignore the untracked child");
+        assert!(
+            strict(),
+            "local evidence should account for the untracked child"
+        );
         fs::write(nested.join("tracked"), "working\n").unwrap();
         assert!(selected());
         for policy in ["dirty", "all"] {
@@ -1608,7 +1639,7 @@ mod tests {
         fs::write(root.join(".gitattributes"), "visible.txt diff\n").unwrap();
         let repo = Repository::open(root).unwrap();
         let head = repo.head_state().unwrap();
-        let private = local_git(&repo, &head, true).unwrap().dir;
+        let private = local_git(&repo, &head, true, None).unwrap().dir;
         fs::write(root.join("rules/attrs"), "*.txt diff\n").unwrap();
         let flag = format!("--git-dir={}", private.path().display());
         assert_eq!(
@@ -1636,12 +1667,12 @@ mod tests {
                 outside.path().to_str().unwrap(),
             ],
         );
-        assert!(local_git(&repo, &head, true).is_err());
+        assert!(local_git(&repo, &head, true, None).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(root.join("rules"), root.join("linked")).unwrap();
             git(root, &["config", "core.attributesFile", "linked/attrs"]);
-            assert!(local_git(&repo, &head, true).is_err());
+            assert!(local_git(&repo, &head, true, None).is_err());
         }
     }
 

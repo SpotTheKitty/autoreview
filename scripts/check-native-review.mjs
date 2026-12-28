@@ -3,6 +3,7 @@ import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
 import { qualifyLocalFilters } from "./fixtures/local-filters.mjs";
+import { qualifyGitlinkLineEndings } from "./fixtures/gitlink-line-endings.mjs";
 import { inspectGitlink, qualifyGitlinks } from "./fixtures/gitlink-review.mjs";
 import { inspectLocalBinary, qualifyLocalBinary } from "./fixtures/local-binary-deletion.mjs";
 import { stageFixtureSymlink } from "./fixtures/tracked-symlink.mjs";
@@ -435,7 +436,10 @@ try {
   const checkSparse = () => qualifySparse({root,gitBinary:git,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkSplit = () => qualifySplitIndex({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkFilters = () => qualifyLocalFilters({root,home,gitExecutable:git,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
-  const checkGitlinks = () => qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
+  const checkGitlinks = async () => {
+    qualifyGitlinkLineEndings({root, git, native, vendor, env, tagged: realpathSync(oracles[releases.indexOf("v0.12.0")])});
+    await qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
+  };
   const checkLocalBinary = () => qualifyLocalBinary({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{localBinaryState=s;}});
   const checkAllocation = () => qualifyAllocation({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,setState:s=>{allocatedState=s;}});
   const checkImages = () => qualifyBranchImages({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases});

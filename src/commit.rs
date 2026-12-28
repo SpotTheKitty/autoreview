@@ -658,28 +658,54 @@ impl Repository {
             self.home.path().map(Path::to_owned).ok_or_else(|| {
                 io::Error::other("cannot establish the operator's Git config home")
             })?;
-        let xdg = env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL").filter(|p| !p.is_empty()) {
-            self.require_external(Path::new(&p))?;
-        } else {
-            self.require_external(&home.join(".gitconfig"))?;
-            self.require_external(&xdg.join("git/config"))?;
-        }
+        self.global_config_files(&home)?;
         Ok(home)
     }
 
-    pub(crate) fn autocrlf(&self) -> io::Result<String> {
-        let operator_home = match self.home {
-            GitHome::Operator(_) => Some(self.config_home()?),
-            GitHome::Guest(_) => None,
+    fn global_config_files(&self, home: &Path) -> io::Result<Vec<PathBuf>> {
+        let sources = if let Some(path) = env::var_os("GIT_CONFIG_GLOBAL").filter(|p| !p.is_empty())
+        {
+            vec![PathBuf::from(path)]
+        } else {
+            let xdg = env::var_os("XDG_CONFIG_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            vec![home.join(".gitconfig"), xdg.join("git/config")]
         };
-        let value = String::from_utf8(self.read_with_home(
+        for source in &sources {
+            self.require_external(source)?;
+        }
+        Ok(sources)
+    }
+
+    pub(crate) fn projected_autocrlf(&self) -> io::Result<Option<&'static str>> {
+        if matches!(self.home, GitHome::Guest(_)) {
+            return Ok(None);
+        }
+        let home = self
+            .home
+            .path()
+            .ok_or_else(|| io::Error::other("cannot establish the operator's Git config home"))?;
+        let sources = self.global_config_files(home)?;
+        // The released diff/status launcher supplies a command-scope scalar only
+        // when an external config file exists. Git propagates it into submodules.
+        if env::var_os("GIT_CONFIG_GLOBAL").is_some_and(|p| p.is_empty())
+            || !sources.iter().any(|p| p.is_file())
+            || sources.iter().any(|p| p.exists() && !p.is_file())
+        {
+            return Ok(None);
+        }
+        self.autocrlf(Some(home))
+    }
+
+    pub(crate) fn autocrlf(&self, home: Option<&Path>) -> io::Result<Option<&'static str>> {
+        let raw = self.read_with_home(
             &[
                 "config",
                 "--includes",
+                "--null",
+                "--show-scope",
                 "--type=bool-or-str",
                 "--default",
                 "false",
@@ -687,14 +713,20 @@ impl Repository {
                 "core.autocrlf",
             ],
             64,
-            operator_home.as_deref(),
-        )?)
-        .map_err(io::Error::other)?;
-        let value = value.trim_end();
-        if !matches!(value, "true" | "false" | "input") {
-            return Err(io::Error::other("invalid Git line-ending configuration"));
+            home,
+        )?;
+        // The default is the only command-scope value in this scalar-only query.
+        // An explicitly configured false must override a nested repository's true.
+        if raw == b"command\0false\0" {
+            return Ok(None);
         }
-        Ok(value.to_owned())
+        let value = raw.splitn(2, |b| *b == 0).nth(1);
+        match value {
+            Some(b"true\0") => Ok(Some("true")),
+            Some(b"false\0") => Ok(Some("false")),
+            Some(b"input\0") => Ok(Some("input")),
+            _ => Err(io::Error::other("invalid Git line-ending configuration")),
+        }
     }
 
     fn index_metadata(
@@ -1578,7 +1610,7 @@ mod tests {
         };
         git(&["init", "--quiet", "--template=", "-b", "main"])?;
         git(&["config", "--local", "core.autocrlf", "input"])?;
-        assert_eq!(repo.autocrlf()?, "input");
+        assert_eq!(repo.autocrlf(None)?, Some("input"));
         git(&[
             "config",
             "--local",
