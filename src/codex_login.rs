@@ -326,8 +326,8 @@ mod tests {
         let workspace = base.join("repo");
         assert!(
             Command::new("git")
-                .args(["init", "-q", "--template="])
-                .arg(&workspace)
+                .current_dir(base)
+                .args(["init", "-q", "--template=", "repo"])
                 .status()
                 .unwrap()
                 .success()
