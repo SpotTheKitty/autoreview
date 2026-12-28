@@ -77,10 +77,10 @@ impl Drop for OutputLock {
         // All writes have finished. Unlink while retaining the exclusive
         // lock. A contender that opened the old inode must revalidate its
         // name after locking, before it can ever write a report or status.
-        if self.owns_entry().unwrap_or(false) {
-            if let Err(e) = fs::remove_file(&self.path) {
-                eprintln!("autoreview output lock cleanup: {e}");
-            }
+        if self.owns_entry().unwrap_or(false)
+            && let Err(e) = fs::remove_file(&self.path)
+        {
+            eprintln!("autoreview output lock cleanup: {e}");
         }
     }
 }

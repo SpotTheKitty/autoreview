@@ -259,12 +259,12 @@ impl Context {
         }
     }
     pub fn verify(&self, repo: &Repository) -> io::Result<()> {
-        if self.sources.is_empty() {
-            if let Some(path) = &self.path {
-                repo.require_external(path)?;
-                if path.try_exists()? {
-                    return Err(io::Error::other("OpenClaw config appeared during review"));
-                }
+        if self.sources.is_empty()
+            && let Some(path) = &self.path
+        {
+            repo.require_external(path)?;
+            if path.try_exists()? {
+                return Err(io::Error::other("OpenClaw config appeared during review"));
             }
         }
         for (path, expected) in &self.sources {
@@ -332,10 +332,10 @@ pub fn cleanup_failed(bytes: &[u8]) -> bool {
 }
 pub fn completion(bytes: &[u8], model: &str, models: &mut Vec<String>) -> io::Result<Vec<u8>> {
     let out = engine::openclaw_completion(bytes, (!model.is_empty()).then_some(model))?;
-    if let Some(actual) = out["effective_model"].as_str() {
-        if !models.iter().any(|s| s == actual) {
-            models.push(actual.to_owned());
-        }
+    if let Some(actual) = out["effective_model"].as_str()
+        && !models.iter().any(|s| s == actual)
+    {
+        models.push(actual.to_owned());
     }
     let report = crate::result::decode(out["final"].as_str().unwrap())?;
     Ok(serde_json::to_vec(&report)?)

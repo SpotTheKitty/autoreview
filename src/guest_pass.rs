@@ -131,11 +131,11 @@ impl Passes {
 pub fn validate_options(flags: &[String]) -> io::Result<()> {
     // The sandbox caller can select evidence and review settings. The outer
     // operation owns engine selection, exchange and all output destinations.
-    let mut pairs = flags.chunks_exact(2);
-    if !pairs.remainder().is_empty()
-        || !pairs.all(|pair| {
+    let (pairs, remainder) = flags.as_chunks::<2>();
+    if !remainder.is_empty()
+        || !pairs.iter().all(|[name, _]| {
             matches!(
-                pair[0].as_str(),
+                name.as_str(),
                 "--mode"
                     | "--commit"
                     | "--base"

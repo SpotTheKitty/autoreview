@@ -144,13 +144,12 @@ pub fn classify(
         {
             return Err(invalid());
         }
-        if let Some(a) = &f.source_attribution {
-            if !matches!(a.target.as_str(), "index" | "working_tree")
+        if let Some(a) = &f.source_attribution
+            && (!matches!(a.target.as_str(), "index" | "working_tree")
                 || !matches!(a.side.as_str(), "present" | "removed")
-                || a.column == 0
-            {
-                return Err(invalid());
-            }
+                || a.column == 0)
+        {
+            return Err(invalid());
         }
         let raw = f.code_location.file_path.replace('\\', "/");
         if raw.split('/').any(|p| p == "..") {

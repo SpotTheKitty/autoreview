@@ -201,13 +201,12 @@ pub fn amp_attestation(input: &str, workspace: &Path) -> io::Result<bool> {
     {
         return Err(invalid());
     }
-    if let Some(final_blocks) = events[4]["message"]["content"].as_array() {
-        if final_blocks
+    if let Some(final_blocks) = events[4]["message"]["content"].as_array()
+        && final_blocks
             .iter()
             .any(|b| !matches!(b["type"].as_str(), Some("text" | "thinking")))
-        {
-            return Err(invalid());
-        }
+    {
+        return Err(invalid());
     }
     if events[5]["subtype"] != "success" || events[5]["is_error"] != false {
         return Err(invalid());

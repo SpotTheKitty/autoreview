@@ -101,10 +101,10 @@ impl Events {
         }
         if let Some(content) = event.pointer("/message/content").and_then(Value::as_array) {
             for item in content {
-                if item["type"] == "text" {
-                    if let Some(value) = item["text"].as_str().and_then(candidate) {
-                        self.assistant_text = Some(value);
-                    }
+                if item["type"] == "text"
+                    && let Some(value) = item["text"].as_str().and_then(candidate)
+                {
+                    self.assistant_text = Some(value);
                 }
             }
         }
@@ -131,12 +131,12 @@ pub fn decode(input: &str) -> io::Result<Value> {
     // fragment of a valid multiline JSON document.
     if let Some((_, tail)) = text.rsplit_once('\n') {
         let tail = tail.trim();
-        if tail.starts_with('{') && tail.ends_with('}') {
-            if let Ok(event) = serde_json::from_str(tail) {
-                if is_terminal(&event) {
-                    return terminal_report(event);
-                }
-            }
+        if tail.starts_with('{')
+            && tail.ends_with('}')
+            && let Ok(event) = serde_json::from_str(tail)
+            && is_terminal(&event)
+        {
+            return terminal_report(event);
         }
     }
     let mut events = Events::default();
@@ -161,10 +161,9 @@ pub fn decode(input: &str) -> io::Result<Value> {
             if events.terminal.is_none()
                 && events.last_text.is_none()
                 && events.assistant_text.is_none()
+                && let Some(value) = candidate(text)
             {
-                if let Some(value) = candidate(text) {
-                    return Ok(value);
-                }
+                return Ok(value);
             }
         }
     }

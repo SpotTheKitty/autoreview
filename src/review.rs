@@ -307,10 +307,10 @@ impl Options {
                 opt.settings.fallback =
                     crate::codex::fallback(&opt.settings.model, defaulted).to_owned();
             }
-            if codex_config.is_empty() {
-                if let Ok(raw) = env::var("AUTOREVIEW_CODEX_CONFIG") {
-                    codex_config.extend(raw.split(';').map(str::to_owned));
-                }
+            if codex_config.is_empty()
+                && let Ok(raw) = env::var("AUTOREVIEW_CODEX_CONFIG")
+            {
+                codex_config.extend(raw.split(';').map(str::to_owned));
             }
             let speed = speed.or_else(|| {
                 env::var("AUTOREVIEW_CODEX_SPEED")
@@ -1006,10 +1006,10 @@ pub(crate) fn run_with_repository(
         }
         return Ok(0);
     }
-    if let Some(r) = runner.direct() {
-        if let Err(f) = r.prepare_codex_route(signal) {
-            return status.failed(f, None);
-        }
+    if let Some(r) = runner.direct()
+        && let Err(f) = r.prepare_codex_route(signal)
+    {
+        return status.failed(f, None);
     }
     let mut reports = Vec::new();
     let mut usage = Value::Null;
@@ -1047,10 +1047,10 @@ pub(crate) fn run_with_repository(
                 &mut status.effective_models,
                 selected_model,
             );
-            if let Some(attempt) = attempt {
-                if let Err(f) = reviewer::add_usage(&mut usage, &attempt) {
-                    return status.failed(f, None);
-                }
+            if let Some(attempt) = attempt
+                && let Err(f) = reviewer::add_usage(&mut usage, &attempt)
+            {
+                return status.failed(f, None);
             }
             if outcome.as_ref().is_err_and(|f| f.codex_route_failure)
                 && runner

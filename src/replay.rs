@@ -50,10 +50,11 @@ pub fn plan_path(args: &[String]) -> io::Result<&Path> {
             "expected autoreview replay <plan.json> or --replay <plan.json> [--engine codex]",
         )
     };
-    if let [path] = args {
-        if !path.starts_with("--") && !path.trim().is_empty() {
-            return Ok(path.as_ref());
-        }
+    if let [path] = args
+        && !path.starts_with("--")
+        && !path.trim().is_empty()
+    {
+        return Ok(path.as_ref());
     }
     let mut path = None;
     let mut engine = None;

@@ -847,10 +847,9 @@ fn local_git(
         &attrs,
         &private_info.join("attributes"),
         &mut metadata_budget,
-    ) {
-        if e.kind() != io::ErrorKind::NotFound {
-            return Err(e);
-        }
+    ) && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
     }
     let tracked = repo.read(
         &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
@@ -871,12 +870,13 @@ fn local_git(
         {
             continue;
         }
-        if let (Some(input), Some(path)) = (skipped.as_mut(), fields.next()) {
-            if metadata.starts_with(b"S ") && metadata.ends_with(b" 0") {
-                input.write_all(path)?;
-                input.write_all(&[0])?;
-                continue;
-            }
+        if let (Some(input), Some(path)) = (skipped.as_mut(), fields.next())
+            && metadata.starts_with(b"S ")
+            && metadata.ends_with(b" 0")
+        {
+            input.write_all(path)?;
+            input.write_all(&[0])?;
+            continue;
         }
         return Err(io::Error::other(
             "masked, unmerged or nonregular entry outside native local admission",

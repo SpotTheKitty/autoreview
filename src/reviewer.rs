@@ -1092,10 +1092,11 @@ impl<'a> Runner<'a> {
             signal,
             Output::Codex(observed_usage, model, display.as_mut()),
         );
-        if let Some(display) = &display {
-            if self.settings.stage_dir.is_some() && self.first_stage.is_none() {
-                self.first_stage = Some(Box::new(display.finish(events.as_ref().err())));
-            }
+        if let Some(display) = &display
+            && self.settings.stage_dir.is_some()
+            && self.first_stage.is_none()
+        {
+            self.first_stage = Some(Box::new(display.finish(events.as_ref().err())));
         }
         let events = events?;
         let mut terminal = None;
@@ -1299,10 +1300,8 @@ fn reviewer_row(
         stream.read(stderr);
     }
     let stopped = auth.observe(row, stderr, Instant::now());
-    if !stopped {
-        if let Some(stream) = stream {
-            stream.row(row, stderr, start, timeout, signal)?;
-        }
+    if !stopped && let Some(stream) = stream {
+        stream.row(row, stderr, start, timeout, signal)?;
     }
     Ok(stopped)
 }
@@ -1319,10 +1318,10 @@ fn supervise(
         if error.kind() == io::ErrorKind::TimedOut {
             return Failure::new("timeout");
         }
-        if error.kind() == io::ErrorKind::Interrupted {
-            if let Err(failure) = interrupted(signal) {
-                return failure;
-            }
+        if error.kind() == io::ErrorKind::Interrupted
+            && let Err(failure) = interrupted(signal)
+        {
+            return failure;
         }
         eprintln!("reviewer process supervision: {error}");
         Failure::new("engine_error")
@@ -1407,10 +1406,10 @@ fn supervise(
                     let result = stderr_cursor.visit(log.as_file_mut(), m.len(), eof, |row| {
                         reviewer_row(&mut mode, &mut auth_stop, row, true, start, timeout, signal)
                     });
-                    if stderr_cursor.offset > prior {
-                        if let Output::Codex(_, _, Some(display)) = &mut mode {
-                            display.read(true);
-                        }
+                    if stderr_cursor.offset > prior
+                        && let Output::Codex(_, _, Some(display)) = &mut mode
+                    {
+                        display.read(true);
                     }
                     match result {
                         Ok(true) => break Err(auth_failure()),
@@ -1450,10 +1449,10 @@ fn supervise(
                     }
                     Ok(false)
                 });
-                if stdout_cursor.offset > prior {
-                    if let Output::Codex(_, _, Some(display)) = &mut mode {
-                        display.read(false);
-                    }
+                if stdout_cursor.offset > prior
+                    && let Output::Codex(_, _, Some(display)) = &mut mode
+                {
+                    display.read(false);
                 }
                 match result {
                     Ok(true) => break Err(auth_failure()),
@@ -1558,17 +1557,18 @@ fn supervise(
         .and_then(|()| output.take(8_000_001).read_to_end(&mut bytes));
     // Usage can arrive after a malformed or failed row even on zero exit.
     // Record the last billable sample independently of report validation.
-    if read.is_ok() && bytes.len() <= 8_000_000 {
-        if let Output::Codex(out, _, _) = &mut mode {
-            for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
-                if let Ok(event) = serde_json::from_slice::<Value>(line) {
-                    if event["type"] == "turn.completed" {
-                        let sample = usage(Some(&event["usage"]), false);
-                        if !sample["tokens"].is_null() {
-                            **out = Some(sample);
-                            break;
-                        }
-                    }
+    if read.is_ok()
+        && bytes.len() <= 8_000_000
+        && let Output::Codex(out, _, _) = &mut mode
+    {
+        for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
+            if let Ok(event) = serde_json::from_slice::<Value>(line)
+                && event["type"] == "turn.completed"
+            {
+                let sample = usage(Some(&event["usage"]), false);
+                if !sample["tokens"].is_null() {
+                    **out = Some(sample);
+                    break;
                 }
             }
         }
@@ -1586,36 +1586,33 @@ fn supervise(
         }
         // A CLI can emit billable usage before failing or being interrupted.
         // Keep the last valid sample without authorizing its terminal result.
-        if let Output::Config(section) = mode {
-            if read.is_ok()
-                && failure.reason == "engine_error"
-                && failure.code.is_some()
-                && crate::openclaw::unset_section(&bytes, section)
-            {
-                return Ok(b"{}".to_vec());
-            }
+        if let Output::Config(section) = mode
+            && read.is_ok()
+            && failure.reason == "engine_error"
+            && failure.code.is_some()
+            && crate::openclaw::unset_section(&bytes, section)
+        {
+            return Ok(b"{}".to_vec());
         }
-        if let Output::Codex(_, model, _) = mode {
-            if failure.reason == "engine_error"
-                && failure.code.is_some()
-                && read.is_ok()
-                && bytes.len() <= 8_000_000
+        if let Output::Codex(_, model, _) = mode
+            && failure.reason == "engine_error"
+            && failure.code.is_some()
+            && read.is_ok()
+            && bytes.len() <= 8_000_000
+        {
+            let log = diagnostics.as_mut().unwrap().as_file_mut();
+            let mut errors = Vec::new();
+            if log
+                .rewind()
+                .and_then(|()| log.take(2_000_001).read_to_end(&mut errors))
+                .is_ok()
+                && errors.len() <= 2_000_000
             {
-                let log = diagnostics.as_mut().unwrap().as_file_mut();
-                let mut errors = Vec::new();
-                if log
-                    .rewind()
-                    .and_then(|()| log.take(2_000_001).read_to_end(&mut errors))
-                    .is_ok()
-                    && errors.len() <= 2_000_000
-                {
-                    if failure.code.is_some_and(|c| c > 0) {
-                        failure.codex_route_failure =
-                            crate::codex::auth_route_failure(&bytes, &errors);
-                    }
-                    if crate::codex::model_access_failure(&bytes, &errors, model) {
-                        failure.reason = "model_access";
-                    }
+                if failure.code.is_some_and(|c| c > 0) {
+                    failure.codex_route_failure = crate::codex::auth_route_failure(&bytes, &errors);
+                }
+                if crate::codex::model_access_failure(&bytes, &errors, model) {
+                    failure.reason = "model_access";
                 }
             }
         }

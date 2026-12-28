@@ -131,10 +131,10 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
     }
     let mut result = BTreeMap::new();
     for Section { path, url } in sections.into_values() {
-        if let (Some(path), Some(url)) = (path, url) {
-            if result.insert(path, url).is_some() {
-                return Err(io::Error::other("ambiguous .gitmodules submodule path"));
-            }
+        if let (Some(path), Some(url)) = (path, url)
+            && result.insert(path, url).is_some()
+        {
+            return Err(io::Error::other("ambiguous .gitmodules submodule path"));
         }
     }
     Ok(result)

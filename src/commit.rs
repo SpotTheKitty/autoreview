@@ -324,19 +324,20 @@ pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Resul
         if cfg!(windows) && file.extension().is_none() {
             file.set_extension("exe");
         }
-        if file.is_absolute() && !file.starts_with(repo) {
-            if let Ok(real) = file.canonicalize() {
-                if real.is_file() && !real.starts_with(repo) {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if real.metadata()?.permissions().mode() & 0o111 == 0 {
-                            continue;
-                        }
-                    }
-                    return Ok(real);
+        if file.is_absolute()
+            && !file.starts_with(repo)
+            && let Ok(real) = file.canonicalize()
+            && real.is_file()
+            && !real.starts_with(repo)
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if real.metadata()?.permissions().mode() & 0o111 == 0 {
+                    continue;
                 }
             }
+            return Ok(real);
         }
     }
     Err(io::Error::other(
@@ -910,17 +911,17 @@ impl Repository {
             state.update(raw);
             if links.contains(raw) {
                 let path = self.root.join(rel);
-                if let Ok(meta) = path.symlink_metadata() {
-                    if meta.is_dir() {
-                        state.update(b"gitlink-directory");
-                        if let Some(nested) = self.nested_link(rel)? {
-                            state.update(nested.snapshot(signal, local)?);
-                        } else {
-                            state.update(b"uninitialized");
-                            state.update(meta.len().to_le_bytes());
-                        }
-                        continue;
+                if let Ok(meta) = path.symlink_metadata()
+                    && meta.is_dir()
+                {
+                    state.update(b"gitlink-directory");
+                    if let Some(nested) = self.nested_link(rel)? {
+                        state.update(nested.snapshot(signal, local)?);
+                    } else {
+                        state.update(b"uninitialized");
+                        state.update(meta.len().to_le_bytes());
                     }
+                    continue;
                 }
             }
             let (handle, meta) = match self.working_source(rel)? {
