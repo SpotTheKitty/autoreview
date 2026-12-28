@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local reviews can plan ordinary staged and unstaged tracked-text patches whose combined size exceeds 64 MiB. Individual patches and mixed-source snapshots retain their existing admission limits.
+
 * Codex reviews using an external keyring or auto store require support for omitting personal instructions. Stock Codex 0.180.0 reports the missing capability before review input is sent. File-backed and explicitly selected provider routes still use their private review profiles.
 
 * All five reviewers receive the operator’s proxy settings. Codex also preserves explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
