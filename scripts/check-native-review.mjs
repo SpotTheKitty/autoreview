@@ -736,7 +736,13 @@ try {
     keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", isolated_requests: 4, logged_out: true };
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
-  let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
+  // Exercise argument overrides through a completed review with the installed Codex CLI.
+  let run = await review("clean", ["--max-review-passes", "1"], false, undefined, repo, {
+    AUTOREVIEW_ENGINE_TIMEOUT_SECONDS: "0",
+    AUTOREVIEW_MAX_REVIEW_PASSES: "0",
+  });
+  assert.equal(run.code, 0, run.diagnostic);
+  assert.equal(run.status.status, "scoped-clean");
   assert.equal(run.status.report_produced,true);assert.ok(requests>0);
   const cleanMs=Math.round(performance.now()-elapsed), cleanRss=run.rss;
   if(!smoke) await checkLogin();

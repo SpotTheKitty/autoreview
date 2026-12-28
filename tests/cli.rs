@@ -145,7 +145,7 @@ fn help_and_missing_values_stop_before_repository_or_reviewer_access() {
 
 #[test]
 fn timeout_and_pass_arguments_preserve_release_error_and_override_order() {
-    let dir = fixture(b"content", "sha1");
+    let dir = tempdir().unwrap();
     for (key, flag, valid, diagnostic) in [
         (
             "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS",
@@ -163,6 +163,7 @@ fn timeout_and_pass_arguments_preserve_release_error_and_override_order() {
         let run = |default: &str, args: &[&str]| {
             Command::new(env!("CARGO_BIN_EXE_autoreview"))
                 .current_dir(dir.path())
+                .env("PATH", dir.path())
                 .env(key, default)
                 .args(args)
                 .output()
@@ -190,21 +191,11 @@ fn timeout_and_pass_arguments_preserve_release_error_and_override_order() {
             assert!(!message.contains("fixture-invalid-value"));
         }
         assert!(run("0", &["--version"]).status.success());
+        let out = run("0", &[flag, valid, "--help"]);
         assert!(
-            run(
-                "0",
-                &[
-                    flag,
-                    valid,
-                    "--mode",
-                    "commit",
-                    "--commit",
-                    "HEAD",
-                    "--dry-run"
-                ]
-            )
-            .status
-            .success()
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
