@@ -520,7 +520,10 @@ try {
         attemptedModels.length = 0;
         const args = ["--model", primary, "--no-web-search", "--expect-findings"];
         if (!fallback) args.push("--codex-no-fallback");
-        const prior = readFileSync(jsonPath);
+        // A successful fallback must publish new bytes. The disabled case
+        // starts with that genuine previous finding and must leave it intact.
+        const prior = fallback ? undefined : readFileSync(jsonPath);
+        if (fallback) rmSync(jsonPath, {force: true});
         const kind = launcher === directEntry ? "access-explicit" : "access-explicit-reference";
         rmSync(statusPath, {force: true});
         const result = await review(kind, args, false, undefined, repo, {}, launcher);
