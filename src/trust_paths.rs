@@ -30,12 +30,17 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
         }
         let mut parts = path.components();
         let path = match parts.next().and_then(|p| p.as_os_str().to_str()) {
-            Some("~") => env::home_dir()?.join(parts.as_path()),
             Some(user) if user.starts_with('~') => user_home(&user[1..])?.join(parts.as_path()),
             _ => path.to_owned(),
         };
-        let resolved = resolve(&std::path::absolute(path).ok()?, 40, None).ok()?;
-        (!resolved.starts_with(repo)).then_some(resolved)
+        let absolute = std::path::absolute(&path).ok()?;
+        let resolved = resolve(&absolute, &mut Vec::new(), None).ok()?;
+        if resolved.starts_with(repo) {
+            return None;
+        }
+        #[cfg(windows)]
+        let resolved = vendor_path(&path, resolved);
+        Some(resolved)
     };
     if key != "SSL_CERT_DIR" {
         return external(Path::new(value)).map(PathBuf::into_os_string);
@@ -52,16 +57,10 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
                     for entry in entries {
                         let entry = entry.ok()?;
                         if entry.file_type().ok()?.is_symlink() {
-                            let path = entry.path();
-                            let target = path.metadata();
-                            if target.as_ref().is_ok_and(|info| !info.is_file()) {
-                                continue;
-                            }
-                            match resolve(&path, 40, Some(repo)) {
-                                Ok(_) => (),
-                                // An unreadable external entry cannot contribute a root.
-                                // A missing target inside the reviewed tree can appear later.
-                                Err(PathError::Unavailable) if target.is_err() => (),
+                            match resolve(&entry.path(), &mut Vec::new(), Some(repo)) {
+                                // A verified external cycle cannot supply a root.
+                                // An unknown target can, so omit the list on inspection failure.
+                                Ok(_) | Err(PathError::Cycle) => (),
                                 Err(_) => return None,
                             }
                         }
@@ -82,12 +81,24 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
 
 #[cfg(unix)]
 fn user_home(user: &str) -> Option<PathBuf> {
-    Some(nix::unistd::User::from_name(user).ok()??.dir)
+    if user.is_empty() {
+        env::home_dir()
+    } else {
+        Some(nix::unistd::User::from_name(user).ok()??.dir)
+    }
 }
 
 #[cfg(windows)]
 fn user_home(user: &str) -> Option<PathBuf> {
-    let home = env::home_dir()?;
+    let home = env::var_os("USERPROFILE").map(PathBuf::from).or_else(|| {
+        Some(
+            PathBuf::from(env::var_os("HOMEDRIVE").unwrap_or_default())
+                .join(env::var_os("HOMEPATH")?),
+        )
+    })?;
+    if user.is_empty() {
+        return Some(home);
+    }
     let current = env::var_os("USERNAME")?;
     if OsStr::new(user) == current.as_os_str() {
         Some(home)
@@ -98,12 +109,33 @@ fn user_home(user: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn vendor_path(selector: &Path, resolved: PathBuf) -> PathBuf {
+    if matches!(selector.components().next(), Some(Component::Prefix(p)) if p.kind().is_verbatim())
+    {
+        return resolved;
+    }
+    // Several TLS clients join a hash filename with a forward slash. Keep
+    // the DOS or UNC spelling when it names the checked path, including missing tails.
+    let plain = crate::spool::windows_path(&resolved);
+    if plain != resolved && resolve(&plain, &mut Vec::new(), None).is_ok_and(|p| p == resolved) {
+        plain
+    } else {
+        resolved
+    }
+}
+
 enum PathError {
+    Cycle,
     ReviewedTree,
     Unavailable,
 }
 
-fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Result<PathBuf, PathError> {
+fn resolve(
+    path: &Path,
+    links: &mut Vec<PathBuf>,
+    excluded: Option<&Path>,
+) -> Result<PathBuf, PathError> {
     if excluded.is_none()
         && let Ok(resolved) = path.canonicalize()
     {
@@ -128,11 +160,16 @@ fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Result<Pa
                             .parent()
                             .ok_or(PathError::Unavailable)?
                             .join(resolved.read_link().map_err(|_| PathError::Unavailable)?);
-                        resolved = resolve(
-                            &target,
-                            links_left.checked_sub(1).ok_or(PathError::Unavailable)?,
-                            excluded,
-                        )?;
+                        if links.contains(&resolved) {
+                            return Err(PathError::Cycle);
+                        }
+                        if links.len() >= 40 {
+                            return Err(PathError::Unavailable);
+                        }
+                        links.push(resolved);
+                        let next = resolve(&target, links, excluded);
+                        links.pop();
+                        resolved = next?;
                     }
                     Ok(_) => {
                         resolved = resolved
@@ -227,13 +264,54 @@ mod tests {
             std::os::unix::fs::symlink(&cert, store.join("external.pem")).unwrap();
             std::os::unix::fs::symlink(&missing, store.join("pending.pem")).unwrap();
             std::os::unix::fs::symlink("README", store.join("README")).unwrap();
+            let other_dir = base.join("other");
+            fs::create_dir(&other_dir).unwrap();
+            let dir_link = store.join("other-dir");
+            std::os::unix::fs::symlink(&other_dir, &dir_link).unwrap();
             assert_eq!(
                 normalize(&repo, "SSL_CERT_DIR", store.as_os_str()).as_deref(),
                 Some(store.as_os_str())
             );
+            fs::remove_file(&dir_link).unwrap();
+            std::os::unix::fs::symlink(&repo, &dir_link).unwrap();
+            assert_eq!(normalize(&repo, "SSL_CERT_DIR", store.as_os_str()), None);
+            fs::remove_file(dir_link).unwrap();
+
+            use std::os::unix::fs::PermissionsExt;
+            let hidden_link = store.join("uninspectable");
+            std::os::unix::fs::symlink(other_dir.join("entry"), &hidden_link).unwrap();
+            fs::set_permissions(&other_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::symlink_metadata(other_dir.join("entry"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            {
+                assert_eq!(normalize(&repo, "SSL_CERT_DIR", store.as_os_str()), None);
+            }
+            fs::set_permissions(&other_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_file(hidden_link).unwrap();
             std::os::unix::fs::symlink(&cert, repo.join("reference")).unwrap();
             std::os::unix::fs::symlink(repo.join("reference"), store.join("linked.pem")).unwrap();
             assert_eq!(normalize(&repo, "SSL_CERT_DIR", store.as_os_str()), None);
+        }
+        #[cfg(windows)]
+        {
+            let plain = crate::spool::windows_path(&base);
+            assert_ne!(
+                plain, base,
+                "fixture needs an ordinary Windows drive or UNC path"
+            );
+            let plain_cert = plain.join("roots.pem");
+            assert_eq!(
+                normalize(&repo, CODEX, plain_cert.as_os_str()).as_deref(),
+                Some(plain_cert.as_os_str())
+            );
+            assert_eq!(
+                normalize(&repo, "SSL_CERT_DIR", plain.as_os_str()).as_deref(),
+                Some(plain.as_os_str())
+            );
+            assert_eq!(
+                normalize(&repo, CODEX, plain.join("repo/missing.pem").as_os_str()),
+                None
+            );
         }
     }
 }
