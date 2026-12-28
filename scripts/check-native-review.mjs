@@ -217,7 +217,8 @@ const server=createServer(async(req,res)=>{
       assert.ok(!input.includes("outside-hunk-sentinel"));
       report = {...bad, findings:[{...finding,code_location:{file_path:"large.js",line:253}}]};
     }
-    if (kind==="filter-unused") {
+    if (kind.startsWith("filter-unused ")) {
+      assert.ok(input.includes(kind.slice("filter-unused ".length)), "local patch header differs from the released helper");
       assert.ok(input.includes("@@ -3 +3 @@"), "local capture lost configured zero-context hunks");
       assert.ok(input.includes("selected-by-home-config"));
       assert.ok(!input.includes("excluded-by-home-config"));
@@ -398,7 +399,7 @@ try {
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
   const checkSparse = () => qualifySparse({root,gitBinary:git,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkSplit = () => qualifySplitIndex({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
-  const checkFilters = () => qualifyLocalFilters({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
+  const checkFilters = () => qualifyLocalFilters({root,home,gitExecutable:git,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkGitlinks = () => qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
   const checkLocalBinary = () => qualifyLocalBinary({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{localBinaryState=s;}});
   const checkAllocation = () => qualifyAllocation({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,setState:s=>{allocatedState=s;}});

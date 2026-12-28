@@ -433,6 +433,10 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
                 | "indentheuristic"
                 | "noprefix"
                 | "mnemonicprefix"
+                | "srcprefix"
+                | "dstprefix"
+                | "autorefreshindex"
+                | "trustexitcode"
                 | "relative"
                 | "context"
                 | "interhunkcontext"
@@ -449,7 +453,11 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
                 | "submodule"
                 | "ignoresubmodules",
             )
-            | (Some(_), "binary" | "cachetextconv" | "funcname" | "xfuncname" | "wordregex") => {}
+            | (
+                Some(_),
+                "binary" | "cachetextconv" | "funcname" | "xfuncname" | "wordregex"
+                | "trustexitcode",
+            ) => {}
             _ => {
                 return Err(io::Error::other(
                     "configured Git diff setting outside native local admission",

@@ -6,6 +6,7 @@ import { join } from "node:path";
 export async function qualifyLocalFilters({
   root,
   home,
+  gitExecutable,
   runGit,
   review,
   requests,
@@ -31,7 +32,8 @@ with m["capture_storage"](Path.cwd()):
         bundle=m["build_bundle"](Path.cwd(),"local",None,"HEAD")
         text=m["materialize"](bundle.text)
         print(json.dumps({"selected": "return total > 100;" in text, "paths": sorted(bundle.paths),
-            "zero_context": "@@ -3 +3 @@" in text}))
+            "zero_context": "@@ -3 +3 @@" in text,
+            "header": next((line for line in text.splitlines() if line.startswith("diff --git ") and "discount.js" in line), None)}))
     except SystemExit:
         print(json.dumps({"selected":False}))`;
   const reference = () =>
@@ -39,7 +41,7 @@ with m["capture_storage"](Path.cwd()):
       execFileSync(
         process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
         ["-I", "-B", "-c", inspect, oracle],
-        { cwd: repo, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, ...overrides } },
+        { cwd: repo, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, ...overrides, AUTOREVIEW_GIT: gitExecutable } },
       ),
     );
   const source =
@@ -60,6 +62,8 @@ with m["capture_storage"](Path.cwd()):
     ["diff.colorMovedWS", "ignore-space-change"], ["diff.wsErrorHighlight", "all"],
     ["diff.wordRegex", "[[:alpha:]]+"], ["diff.Selected.wordRegex", "[[:alnum:]]+"],
     ["diff.dirstat", "files,10"], ["diff.statNameWidth", "30"], ["diff.statGraphWidth", "20"],
+    ["diff.srcPrefix", "before/"], ["diff.dstPrefix", "after/"], ["diff.autoRefreshIndex", "false"],
+    ["diff.trustExitCode", "true"], ["diff.Selected.trustExitCode", "true"],
   ]) git("config", "--file", settings, key, value);
   git("config", "--file", settings, "diff.Selected.command", "autoreview-fixture-diff-unavailable");
   git("config", "--file", settings, "diff.Selected.textconv", "autoreview-fixture-textconv-unavailable");
@@ -70,10 +74,14 @@ with m["capture_storage"](Path.cwd()):
   writeFileSync(callerIgnores, "selected.txt\n");
   git("config", "--file", overrides.GIT_CONFIG_GLOBAL, "core.excludesFile", callerIgnores.replaceAll("\\", "/"));
   writeFileSync(join(callerGit, "attributes"), "*.js filter=fixture=delta\n");
-  assert.deepEqual(reference(), { selected: true, paths: ["discount.js", "selected.txt"], zero_context: true });
+  const { header, ...selection } = reference();
+  assert.deepEqual(selection, { selected: true, paths: ["discount.js", "selected.txt"], zero_context: true });
+  assert.ok(header, "the released local review must include the tracked patch header");
+  const index = join(repo, ".git", "index");
+  const beforeReview = readFileSync(index);
   let calls = requests();
   const live = await review(
-    "filter-unused",
+    "filter-unused " + header,
     ["--expect-findings"],
     false,
     ["--mode", "auto"],
@@ -82,6 +90,7 @@ with m["capture_storage"](Path.cwd()):
   );
   assert.equal(live.code, 0, live.diagnostic);
   assert.equal(live.status.status, "findings");
+  assert.deepEqual(readFileSync(index), beforeReview, "local capture modified the repository index");
   assert.equal(requests(), calls + 1);
   let prior = readFileSync(jsonPath);
   assert.deepEqual(JSON.parse(prior).findings[0].code_location, {
@@ -109,6 +118,7 @@ with m["capture_storage"](Path.cwd()):
   assert.equal(requests(), calls);
   assert.deepEqual(readFileSync(jsonPath), prior);
   git("config", "--local", "core.bigFileThreshold", "1k");
+  git("config", "--file", settings, "diff.autoRefreshIndex", "true");
   assert.equal(reference().selected, true);
   const mixed = await review("mixed-size-threshold", ["--expect-findings"], false, ["--mode", "local"], repo, overrides);
   assert.equal(mixed.code, 0, mixed.diagnostic);
