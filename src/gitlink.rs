@@ -153,7 +153,7 @@ pub enum Ignore {
 }
 
 impl Ignore {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
             "untracked" => Some(Self::Untracked),
@@ -169,6 +169,7 @@ pub fn status_policies(
     links: &[String],
     private_index: &str,
     configured: bool,
+    global: Ignore,
     nested_untracked: bool,
 ) -> io::Result<BTreeMap<String, Ignore>> {
     if links.is_empty() {
@@ -183,7 +184,7 @@ pub fn status_policies(
                 "--includes",
                 "--null",
                 "--get-regexp",
-                r"^(diff\.ignoresubmodules|submodule\..*\.ignore)$",
+                r"^submodule\..*\.ignore$",
             ],
             1_000_000,
         )?
@@ -203,7 +204,6 @@ pub fn status_policies(
             .ok_or_else(|| io::Error::other("invalid Git submodule ignore setting")),
         None => Ok(fallback),
     };
-    let global = setting("diff.ignoresubmodules", Ignore::None)?;
     // git status -uno sets ignore_untracked_in_submodules after reading diff
     // settings. A named submodule override takes precedence over that flag.
     let default = match global {

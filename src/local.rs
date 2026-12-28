@@ -727,6 +727,8 @@ struct LocalGit {
     dir: TempDir,
     links: Vec<String>,
     has_ignore_config: bool,
+    global_ignore: crate::gitlink::Ignore,
+    show_untracked: bool,
 }
 
 // Git may run repository-configured clean filters even for ordinary working-tree
@@ -904,14 +906,31 @@ fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<Loc
                 .map_err(io::Error::other)
         })
         .collect::<io::Result<_>>()?;
+    let status_keys = if for_capture { "" } else { keys };
     Ok(LocalGit {
         dir: git,
         links,
-        has_ignore_config: !for_capture
-            && keys.split('\0').any(|k| {
-                k == "diff.ignoresubmodules"
-                    || k.starts_with("submodule.") && k.ends_with(".ignore")
-            }),
+        has_ignore_config: status_keys
+            .split('\0')
+            .any(|k| k.starts_with("submodule.") && k.ends_with(".ignore")),
+        global_ignore: if status_keys
+            .split('\0')
+            .any(|k| k == "diff.ignoresubmodules")
+        {
+            ordered_status_setting(
+                repo,
+                "diff.ignoreSubmodules",
+                "--no-type",
+                crate::gitlink::Ignore::None,
+                crate::gitlink::Ignore::parse,
+            )?
+        } else {
+            crate::gitlink::Ignore::None
+        },
+        show_untracked: !status_keys
+            .split('\0')
+            .any(|k| k == "status.showuntrackedfiles")
+            || nested_shows_untracked(repo)?,
     })
 }
 
@@ -947,21 +966,39 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
     check_dirty(repo, DirtyCheck::Auto)
 }
 
+// Git validates every status/diff declaration, even for a repository without
+// links. The last value wins only after all preceding values parsed successfully.
+fn ordered_status_setting<T>(
+    repo: &Repository,
+    key: &str,
+    kind: &str,
+    default: T,
+    parse: impl Fn(&str) -> Option<T>,
+) -> io::Result<T> {
+    let raw = repo.read(
+        &["config", "--includes", "--null", kind, "--get-all", key],
+        1_000_000,
+    )?;
+    std::str::from_utf8(&raw)
+        .map_err(io::Error::other)?
+        .split_terminator('\0')
+        .try_fold(default, |_, value| {
+            parse(value).ok_or_else(|| io::Error::other(format!("invalid Git {key} setting")))
+        })
+}
+
 fn nested_shows_untracked(repo: &Repository) -> io::Result<bool> {
-    // Git runs nested status without -u when the parent requests untracked
-    // contents. Only then does the child's own status default apply.
-    let key = "status.showUntrackedFiles";
-    let read = |option: &str| {
-        repo.read(
-            &["config", "--includes", option, "--null", "--get", key],
-            32,
-        )
-    };
-    match read("--default=normal")?.as_slice() {
-        b"no\0" => Ok(false),
-        b"normal\0" | b"all\0" => Ok(true),
-        _ => Ok(read("--type=bool")? == b"true\0"),
-    }
+    ordered_status_setting(
+        repo,
+        "status.showUntrackedFiles",
+        "--type=bool-or-str",
+        true,
+        |value| match value {
+            "false" => Some(false),
+            "true" | "normal" | "all" => Some(true),
+            _ => None,
+        },
+    )
 }
 
 fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
@@ -969,9 +1006,7 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
     let head = repo.head_state()?;
     let local = local_git(repo, &head, false)?;
     let show_untracked = match check {
-        DirtyCheck::Nested { untracked: true } | DirtyCheck::Evidence => {
-            nested_shows_untracked(repo)?
-        }
+        DirtyCheck::Nested { untracked: true } | DirtyCheck::Evidence => local.show_untracked,
         DirtyCheck::Nested { untracked: false } => false,
         DirtyCheck::Auto => true,
     };
@@ -1019,6 +1054,7 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
             &local.links,
             &dir,
             local.has_ignore_config,
+            local.global_ignore,
             matches!(check, DirtyCheck::Nested { .. }) && show_untracked,
         )?
     };
@@ -1471,6 +1507,18 @@ mod tests {
         fs::write(config, declared).unwrap();
         assert!(nested_shows_untracked(&child).unwrap());
         git(&nested, &["config", "--unset", "status.showUntrackedFiles"]);
+        let key = "status.showUntrackedFiles";
+        for (first, last, expected) in [
+            ("off", "all", Some(true)),
+            ("normal", "true", Some(true)),
+            ("all", "off", Some(false)),
+            ("typo", "no", None),
+        ] {
+            git(&nested, &["config", "--add", key, first]);
+            git(&nested, &["config", "--add", key, last]);
+            assert_eq!(nested_shows_untracked(&child).ok(), expected);
+            git(&nested, &["config", "--unset-all", key]);
+        }
         ignores("untracked");
         assert!(!selected() && strict());
         fs::write(nested.join("tracked"), "working\n").unwrap();
@@ -1528,6 +1576,25 @@ mod tests {
         .unwrap();
         git(root, &["commit", "-qam", "unnamed section"]);
         assert!(selected());
+        git(
+            root,
+            &["config", "--add", "submodule.libs/api..v2.ignore", "typo"],
+        );
+        git(
+            root,
+            &["config", "--add", "submodule.libs/api..v2.ignore", "dirty"],
+        );
+        assert!(!selected());
+        git(root, &["rm", "--cached", "dep"]);
+        git(root, &["commit", "-qm", "remove gitlink"]);
+        git(root, &["config", "--add", "diff.ignoreSubmodules", "typo"]);
+        git(root, &["config", "--add", "diff.ignoreSubmodules", "dirty"]);
+        assert!(
+            dirty(&repo)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Git diff.ignoreSubmodules")
+        );
     }
 
     #[test]
