@@ -151,6 +151,7 @@ export async function qualifyGitlinks({ root, runGit, review, requests, jsonPath
     assert.equal(run.status?.reason, "source_changed", run.diagnostic);
     assert.deepEqual(readFileSync(jsonPath), prior);
     const refuses = async (pattern, mode) => {
+      const prior = readFileSync(jsonPath);
       assert.match(reference("local").refusal, pattern);
       const calls = requests();
       const result = await review("gitlink-refused", [], false, ["--mode", mode], repo);
@@ -166,7 +167,19 @@ export async function qualifyGitlinks({ root, runGit, review, requests, jsonPath
     nested("reset", "--hard", pins[1]);
     const untracked = join(dependency, "untracked.txt");
     writeFileSync(untracked, "local to dependency\n");
-    await refuses(/uncommitted submodule contents/, "auto");
+    await refuses(/uncommitted submodule contents/, "local");
+    git("checkout", "-qb", "submodule-visibility");
+    // With -uno, Git status hides an untracked-only nested change by default.
+    // Explicit local admission still rejects that worktree, even under ignore=all.
+    expectRows(branchOracle, "merge-base -> HEAD", updated);
+    await checkedReview("gitlink-branch", ["--mode", "auto", "--base", base], 0, "scoped-clean");
+    git("config", "submodule.selected-name.ignore", "all");
+    writeFileSync(nestedFile, upstreamMarker + " working\n");
+    await checkedReview("gitlink-branch", ["--mode", "auto", "--base", base], 0, "scoped-clean");
+    await refuses(/uncommitted submodule contents/, "local");
+    git("config", "--unset", "submodule.selected-name.ignore");
+    nested("restore", "--", source);
+    git("checkout", "-q", "main");
     rmSync(untracked);
 
     // Keep the nested Git store but remove its checkout from the superproject.

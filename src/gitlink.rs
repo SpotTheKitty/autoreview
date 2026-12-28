@@ -15,18 +15,18 @@ pub enum Source<'a> {
 #[derive(Default)]
 struct Section {
     path: Option<String>,
-    url: Option<String>,
+    value: Option<String>,
 }
 
 // Ask Git to parse the actual selected .gitmodules object. Includes and
 // repository-local URL overrides have no authority over the reviewed pin.
-fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
+fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Vec<u8>> {
     let mut scratch = None;
     let selected = match source {
-        Source::Absent => return Ok(BTreeMap::new()),
+        Source::Absent => return Ok(Vec::new()),
         Source::Working => {
             let Some((file, meta)) = repo.open_working_file(".gitmodules")? else {
-                return Ok(BTreeMap::new());
+                return Ok(Vec::new());
             };
             if meta.len() > CAPTURE_LIMIT as u64 {
                 return Err(io::Error::other(
@@ -70,7 +70,7 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
             };
             let raw = repo.read(&args, 32768)?;
             if raw.is_empty() {
-                return Ok(BTreeMap::new());
+                return Ok(Vec::new());
             }
             let fields: Vec<_> = std::str::from_utf8(&raw)
                 .map_err(io::Error::other)?
@@ -101,8 +101,12 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
         CAPTURE_LIMIT,
     )?;
     drop(scratch);
+    Ok(raw)
+}
+
+fn sections<'a>(raw: &'a [u8], wanted: &str) -> io::Result<BTreeMap<&'a str, Section>> {
     let mut sections = BTreeMap::<&str, Section>::new();
-    for record in std::str::from_utf8(&raw)
+    for record in std::str::from_utf8(raw)
         .map_err(io::Error::other)?
         .split_terminator('\0')
     {
@@ -113,7 +117,7 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
         else {
             continue;
         };
-        if !matches!(field, "path" | "url") {
+        if field != "path" && field != wanted {
             continue;
         }
         if !record.contains('\n') {
@@ -123,21 +127,116 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
         let target = if field == "path" {
             &mut section.path
         } else {
-            &mut section.url
+            &mut section.value
         };
-        if target.replace(value.to_owned()).is_some() {
+        // Git reads the working .gitmodules with overwrite enabled and ignores
+        // unknown ignore values. Evidence URL mapping still requires one value.
+        if field == "ignore" && Ignore::parse(value).is_none() {
+            continue;
+        }
+        if target.replace(value.to_owned()).is_some() && wanted == "url" {
             return Err(io::Error::other("ambiguous .gitmodules mapping"));
         }
     }
+    Ok(sections)
+}
+
+fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
+    let raw = module_config(repo, source)?;
     let mut result = BTreeMap::new();
-    for Section { path, url } in sections.into_values() {
-        if let (Some(path), Some(url)) = (path, url)
+    for Section { path, value } in sections(&raw, "url")?.into_values() {
+        if let (Some(path), Some(url)) = (path, value)
             && result.insert(path, url).is_some()
         {
             return Err(io::Error::other("ambiguous .gitmodules submodule path"));
         }
     }
     Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ignore {
+    None,
+    Untracked,
+    Dirty,
+    All,
+}
+
+impl Ignore {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "untracked" => Some(Self::Untracked),
+            "dirty" => Some(Self::Dirty),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+pub fn status_policies(
+    repo: &Repository,
+    links: &[String],
+    configured: bool,
+    nested_untracked: bool,
+) -> io::Result<BTreeMap<String, Ignore>> {
+    if links.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Read only the effective ignore settings from Git, once per repository.
+    // Repository config overrides the matching .gitmodules subsection by name.
+    let raw = if configured {
+        repo.read(
+            &[
+                "config",
+                "--includes",
+                "--null",
+                "--get-regexp",
+                r"^(diff\.ignoresubmodules|submodule\..*\.ignore)$",
+            ],
+            1_000_000,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut overrides = BTreeMap::new();
+    for record in std::str::from_utf8(&raw)
+        .map_err(io::Error::other)?
+        .split_terminator('\0')
+    {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        overrides.insert(key, value);
+    }
+    let setting = |key: &str, fallback: Ignore| match overrides.get(key) {
+        Some(raw) => Ignore::parse(raw)
+            .ok_or_else(|| io::Error::other("invalid Git submodule ignore setting")),
+        None => Ok(fallback),
+    };
+    let global = setting("diff.ignoresubmodules", Ignore::None)?;
+    // git status -uno sets ignore_untracked_in_submodules after reading diff
+    // settings. A named submodule override takes precedence over that flag.
+    let default = match global {
+        Ignore::None if !nested_untracked => Ignore::Untracked,
+        other => other,
+    };
+    let mut policies: BTreeMap<_, _> = links.iter().map(|path| (path.clone(), default)).collect();
+    let modules = module_config(repo, Source::Working)?;
+    let mut mapped = BTreeSet::new();
+    for (name, section) in sections(&modules, "ignore")? {
+        let Some(path) = section.path else { continue };
+        if let Some(policy) = policies.get_mut(&path) {
+            if !mapped.insert(path) {
+                return Err(io::Error::other("ambiguous .gitmodules submodule path"));
+            }
+            let fallback = section
+                .value
+                .as_deref()
+                .and_then(Ignore::parse)
+                .unwrap_or(default);
+            *policy = setting(&format!("submodule.{name}.ignore"), fallback)?;
+        }
+    }
+    Ok(policies)
 }
 
 pub struct Mappings {

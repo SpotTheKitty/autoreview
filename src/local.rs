@@ -723,13 +723,15 @@ fn prepare_index(repo: &Repository, base: &str, for_diff: bool) -> io::Result<(T
     Ok((git, owned))
 }
 
+struct LocalGit {
+    dir: TempDir,
+    links: Vec<String>,
+    has_ignore_config: bool,
+}
+
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
-fn local_git(
-    repo: &Repository,
-    base: &str,
-    for_capture: bool,
-) -> io::Result<(TempDir, Vec<String>)> {
+fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<LocalGit> {
     let keys = repo.read(
         &["config", "--includes", "--name-only", "--null", "--list"],
         1_000_000,
@@ -902,14 +904,31 @@ fn local_git(
                 .map_err(io::Error::other)
         })
         .collect::<io::Result<_>>()?;
-    Ok((git, links))
+    Ok(LocalGit {
+        dir: git,
+        links,
+        has_ignore_config: !for_capture
+            && keys.split('\0').any(|k| {
+                k == "diff.ignoresubmodules"
+                    || k.starts_with("submodule.") && k.ends_with(".ignore")
+            }),
+    })
 }
 
 pub(crate) fn snapshot_index(repo: &Repository, head: &str) -> io::Result<TempDir> {
     Ok(prepare_index(repo, head, false)?.0)
 }
 
-fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
+// Automatic selection follows Git status. Explicit evidence capture always
+// inspects the complete nested worktree and refuses unbundled changes.
+#[derive(Clone, Copy)]
+enum DirtyCheck {
+    Auto,
+    Nested { untracked: bool },
+    Evidence,
+}
+
+fn dirty_link(repo: &Repository, rel: &str, check: DirtyCheck) -> io::Result<bool> {
     if !crate::path_policy::canonical(rel) {
         return Err(io::Error::other("invalid tracked gitlink path"));
     }
@@ -917,7 +936,7 @@ fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_dir() => repo
             .nested_link(rel)?
-            .map_or(Ok(false), |nested| dirty(&nested)),
+            .map_or(Ok(false), |nested| check_dirty(&nested, check)),
         Ok(_) => Ok(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -925,18 +944,24 @@ fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
 }
 
 pub fn dirty(repo: &Repository) -> io::Result<bool> {
+    check_dirty(repo, DirtyCheck::Auto)
+}
+
+fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
+    use crate::gitlink::Ignore;
     let head = repo.head_state()?;
-    let (tmp, links) = local_git(repo, &head, false)?;
-    if !repo
-        .files(false, 16_000_000, Some(&tmp.path().join("index")))?
-        .paths
-        .is_empty()
+    let local = local_git(repo, &head, false)?;
+    if !matches!(check, DirtyCheck::Nested { untracked: false })
+        && !repo
+            .files(false, 16_000_000, Some(&local.dir.path().join("index")))?
+            .paths
+            .is_empty()
     {
         return Ok(true);
     }
-    let dir = format!("--git-dir={}", tmp.path().display());
-    // Examine names without rendering patches or invoking checkout-configured
-    // clean filters. Branch selection does not need local diff formatting.
+    let dir = format!("--git-dir={}", local.dir.path().display());
+    // Parent Git compares only tracked paths and pins. Each nested repository
+    // gets its own private index and cannot supply executable filter settings.
     let changed = |staged| {
         let mut args = vec![
             dir.as_str(),
@@ -955,13 +980,38 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
                 args.push(&head);
             }
         }
-        repo.read(&args, 16_000_000).map(|bytes| !bytes.is_empty())
+        repo.read(&args, 16_000_000)
     };
-    if changed(true)? || changed(false)? {
+    // Git status always reports a staged pin, including an ignore=all link.
+    if !changed(true)?.is_empty() {
         return Ok(true);
     }
-    for rel in links {
-        if dirty_link(repo, &rel)? {
+    let working = changed(false)?;
+    let policies = if matches!(check, DirtyCheck::Evidence) {
+        BTreeMap::new()
+    } else {
+        crate::gitlink::status_policies(
+            repo,
+            &local.links,
+            local.has_ignore_config,
+            matches!(check, DirtyCheck::Nested { untracked: true }),
+        )?
+    };
+    for path in working.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        if policies.get(std::str::from_utf8(path).map_err(io::Error::other)?) != Some(&Ignore::All)
+        {
+            return Ok(true);
+        }
+    }
+    for rel in local.links {
+        let nested = match policies.get(&rel) {
+            Some(Ignore::All | Ignore::Dirty) => continue,
+            Some(policy) => DirtyCheck::Nested {
+                untracked: *policy == Ignore::None,
+            },
+            None => DirtyCheck::Evidence,
+        };
+        if dirty_link(repo, &rel, nested)? {
             return Ok(true);
         }
     }
@@ -1046,13 +1096,15 @@ pub fn capture(
     explicit: bool,
     limit: usize,
 ) -> io::Result<Candidate> {
-    let (tmp, links) = local_git(repo, &base, true)?;
+    let LocalGit {
+        dir: tmp, links, ..
+    } = local_git(repo, &base, true)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     let mut omitted_tracked = BTreeSet::new();
     // Inspect nested contents through their own private indexes. Parent Git
     // captures only pointer transitions, so its diff never runs nested filters.
     for rel in links {
-        if dirty_link(repo, &rel)? {
+        if dirty_link(repo, &rel, DirtyCheck::Evidence)? {
             if crate::path_policy::sensitive(&rel, true, false) {
                 omitted_tracked.insert(rel);
             } else {
@@ -1334,6 +1386,76 @@ mod tests {
     }
 
     #[test]
+    fn status_honors_submodule_visibility_without_hiding_local_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("dep");
+        fs::create_dir(&nested).unwrap();
+        for repo in [root, &nested] {
+            git(repo, &["init", "-q", "--template="]);
+        }
+        fs::write(nested.join("tracked"), "base\n").unwrap();
+        git(&nested, &["add", "tracked"]);
+        git(&nested, &["commit", "-qm", "base"]);
+        fs::write(root.join(".gitmodules"),
+            "[submodule \"named.dependency\"]\n path = dep\n url = https://example.invalid/dep.git\n"
+        ).unwrap();
+        git(root, &["add", ".gitmodules", "dep"]);
+        git(root, &["commit", "-qm", "base"]);
+        let repo = Repository::open(root).unwrap();
+        let ignores = |value| {
+            git(
+                root,
+                &["config", "submodule.named.dependency.ignore", value],
+            )
+        };
+        let selected = || dirty(&repo).unwrap();
+        let strict = || check_dirty(&repo, DirtyCheck::Evidence).unwrap();
+
+        fs::write(nested.join("new"), "untracked\n").unwrap();
+        assert!(!selected() && strict());
+        ignores("none");
+        assert!(selected());
+        ignores("untracked");
+        assert!(!selected() && strict());
+        fs::write(nested.join("tracked"), "working\n").unwrap();
+        assert!(selected());
+        for policy in ["dirty", "all"] {
+            ignores(policy);
+            assert!(!selected() && strict());
+            assert!(capture(&repo, repo.head_state().unwrap(), false, 1_000_000).is_err());
+        }
+        git(&nested, &["commit", "-qam", "new pin"]);
+        assert!(!selected());
+        ignores("dirty");
+        assert!(selected());
+        ignores("all");
+        git(root, &["add", "dep"]);
+        assert!(selected());
+        git(root, &["commit", "-qm", "pin"]);
+        // The mapping name is independent of the path. Local config overrides
+        // the committed .gitmodules setting; it can restore visibility as well.
+        git(
+            root,
+            &[
+                "config",
+                "--file",
+                ".gitmodules",
+                "submodule.named.dependency.ignore",
+                "all",
+            ],
+        );
+        git(root, &["commit", "-qam", "ignore dep"]);
+        git(
+            root,
+            &["config", "--unset", "submodule.named.dependency.ignore"],
+        );
+        assert!(!selected());
+        ignores("none");
+        assert!(selected());
+    }
+
+    #[test]
     fn private_attributes_bind_repository_rules_and_keep_git_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1344,7 +1466,7 @@ mod tests {
         fs::write(root.join(".gitattributes"), "visible.txt diff\n").unwrap();
         let repo = Repository::open(root).unwrap();
         let head = repo.head_state().unwrap();
-        let (private, _) = local_git(&repo, &head, true).unwrap();
+        let private = local_git(&repo, &head, true).unwrap().dir;
         fs::write(root.join("rules/attrs"), "*.txt diff\n").unwrap();
         let flag = format!("--git-dir={}", private.path().display());
         assert_eq!(
