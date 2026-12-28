@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/openclaw
-          ref: bc7b29edb53ae1596c9cd840a22e3d39d9530fde # Windows capture PR
+          ref: 23b2a53f2164c7d8f3bd75c21f86461346f35985 # Windows capture PR
           path: candidate
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
