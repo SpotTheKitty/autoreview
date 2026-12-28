@@ -34,7 +34,7 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
             Some(user) if user.starts_with('~') => user_home(&user[1..])?.join(parts.as_path()),
             _ => path.to_owned(),
         };
-        let resolved = resolve(&std::path::absolute(path).ok()?, 40, None)?;
+        let resolved = resolve(&std::path::absolute(path).ok()?, 40, None).ok()?;
         (!resolved.starts_with(repo)).then_some(resolved)
     };
     if key != "SSL_CERT_DIR" {
@@ -52,7 +52,18 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
                     for entry in entries {
                         let entry = entry.ok()?;
                         if entry.file_type().ok()?.is_symlink() {
-                            resolve(&entry.path(), 40, Some(repo))?;
+                            let path = entry.path();
+                            let target = path.metadata();
+                            if target.as_ref().is_ok_and(|info| !info.is_file()) {
+                                continue;
+                            }
+                            match resolve(&path, 40, Some(repo)) {
+                                Ok(_) => (),
+                                // An unreadable external entry cannot contribute a root.
+                                // A missing target inside the reviewed tree can appear later.
+                                Err(PathError::Unavailable) if target.is_err() => (),
+                                Err(_) => return None,
+                            }
                         }
                     }
                 }
@@ -87,11 +98,16 @@ fn user_home(user: &str) -> Option<PathBuf> {
     }
 }
 
-fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Option<PathBuf> {
+enum PathError {
+    ReviewedTree,
+    Unavailable,
+}
+
+fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Result<PathBuf, PathError> {
     if excluded.is_none()
         && let Ok(resolved) = path.canonicalize()
     {
-        return Some(resolved);
+        return Ok(resolved);
     }
     // The released helper uses Path.resolve(strict=False). Keep missing tails
     // and apply ".." after resolving each link, even after a missing component.
@@ -104,25 +120,40 @@ fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Option<Pa
             Component::Normal(name) => {
                 resolved.push(name);
                 if excluded.is_some_and(|root| resolved.starts_with(root)) {
-                    return None;
+                    return Err(PathError::ReviewedTree);
                 }
                 match resolved.symlink_metadata() {
                     Ok(info) if info.is_symlink() => {
-                        let target = resolved.parent()?.join(resolved.read_link().ok()?);
-                        resolved = resolve(&target, links_left.checked_sub(1)?, excluded)?;
+                        let target = resolved
+                            .parent()
+                            .ok_or(PathError::Unavailable)?
+                            .join(resolved.read_link().map_err(|_| PathError::Unavailable)?);
+                        resolved = resolve(
+                            &target,
+                            links_left.checked_sub(1).ok_or(PathError::Unavailable)?,
+                            excluded,
+                        )?;
                     }
-                    Ok(_) => resolved = resolved.canonicalize().ok()?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(_) => return None,
+                    Ok(_) => {
+                        resolved = resolved
+                            .canonicalize()
+                            .map_err(|_| PathError::Unavailable)?
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(_) => return Err(PathError::Unavailable),
                 }
                 if excluded.is_some_and(|root| resolved.starts_with(root)) {
-                    return None;
+                    return Err(PathError::ReviewedTree);
                 }
             }
             _ => resolved.push(component.as_os_str()),
         }
     }
-    Some(resolved)
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -138,6 +169,15 @@ mod tests {
         fs::create_dir(&repo).unwrap();
         let cert = base.join("roots.pem");
         fs::write(&cert, b"fixture").unwrap();
+        assert_eq!(
+            normalize(
+                &repo,
+                "SSL_CERT_FILE",
+                base.join("roots.pem/child/../../roots.pem").as_os_str()
+            )
+            .as_deref(),
+            Some(cert.as_os_str())
+        );
         assert_eq!(
             normalize(
                 &repo,
@@ -186,6 +226,7 @@ mod tests {
             fs::create_dir(&store).unwrap();
             std::os::unix::fs::symlink(&cert, store.join("external.pem")).unwrap();
             std::os::unix::fs::symlink(&missing, store.join("pending.pem")).unwrap();
+            std::os::unix::fs::symlink("README", store.join("README")).unwrap();
             assert_eq!(
                 normalize(&repo, "SSL_CERT_DIR", store.as_os_str()).as_deref(),
                 Some(store.as_os_str())
