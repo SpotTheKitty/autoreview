@@ -706,7 +706,33 @@ try {
         throw 'Standard-user qualification exceeded twenty-five minutes.'
     }
     if ($process.ExitCode -ne 0) { throw "Standard-user qualification exited $($process.ExitCode)." }
-    Join-AccountProcesses $sid $operationClock $operationLimit
+    $compileWitnesses = $null
+    if ($CompileProbe) {
+        . (Join-Path $PSScriptRoot 'check-windows-compile-processes.ps1')
+        try {
+            $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
+            if ($profiles.Count -ne 1) { throw 'Missing compile profile.' }
+            $compileProfile = $profiles[0].LocalPath
+            $witnessPath = Join-Path (Join-Path $compileProfile $RunName) 'compile-identities.json'
+            $compileWitnesses = Read-CompileWitnesses $witnessPath $sid $SourceSha256
+        } catch { throw 'The compile-only parent could not verify its private witness record.' }
+    }
+    try {
+        Join-AccountProcesses $sid $operationClock $operationLimit
+    } catch {
+        $settlementFailure = $_
+        if ($CompileProbe) {
+            try {
+                # Reopen and revalidate every survivor under the original account
+                # budget. The private map supplies only earlier opaque ordinals.
+                Write-CompileCensus $sid 'final-survivors' $compileWitnesses.Started $compileWitnesses.Known `
+                    $compileProfile $Rustc $null $operationClock $operationLimit
+            } catch {
+                Write-Output '[windows-compile-processes] {"schema":"windows-compile-processes-v1","stage":"final-survivors","outcome":"identity-unverified","count":null}'
+            }
+        }
+        throw $settlementFailure
+    }
     $targetProfile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     if ($targetProfile.Count -ne 1) { throw 'The exact test profile is unavailable.' }
     $receiptPath = Join-Path (Join-Path $targetProfile[0].LocalPath $RunName) 'result.json'

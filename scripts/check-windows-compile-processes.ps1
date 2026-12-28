@@ -1,11 +1,12 @@
 # Loaded only by the compile-only disposable-account qualification. Image facts
 # are observations; they never exempt a process from the final zero census.
 function Get-CompileImage([string]$Path, [string]$TargetProfile, [string]$Rustc) {
-    $result = [ordered]@{ status = 'unverified'; root = 'unknown'; name = $null; vendor = $null; sha256 = $null }
+    $result = [ordered]@{ status = 'unverified'; root = 'unknown'; stage = 'path'; reason = 'invalid'; name = $null; vendor = $null; sha256 = $null }
     $imageHandle = $null
     try {
         if (![IO.Path]::IsPathFullyQualified($Path)) { return $result }
         $pathValue = [IO.Path]::GetFullPath($Path)
+        $result.stage = 'roots'; $result.reason = 'failed'
         $installation = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
         $roots = [ordered]@{
             windows = [Environment]::GetFolderPath('Windows')
@@ -22,45 +23,61 @@ function Get-CompileImage([string]$Path, [string]$TargetProfile, [string]$Rustc)
             }
         }
         # Do not open arbitrary paths learned from a process snapshot.
-        if ($result.root -ceq 'unknown') { return $result }
+        if ($result.root -ceq 'unknown') { $result.reason = 'outside-roots'; return $result }
+        $result.stage = 'read'; $result.reason = 'failed'
         $file = Get-Item -LiteralPath $pathValue
-        if ($file.PSIsContainer -or $file.Length -gt 128MB) { return $result }
+        if ($file.PSIsContainer) { $result.reason = 'not-file'; return $result }
+        if ($file.Length -gt 128MB) { $result.reason = 'oversize'; return $result }
+        $result.stage = 'physical'
         $ancestor = $file
         while ($null -ne $ancestor) {
-            if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $result }
-            $ancestor = if ($ancestor.PSIsContainer) { $ancestor.Parent } else { $ancestor.Directory }
+            if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { $result.reason = 'reparse'; return $result }
+            $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
         }
         # Deny writes/deletion while checking the public image. A process handle
         # stabilizes process identity; it does not stabilize its on-disk path.
+        $result.stage = 'read'
         $imageHandle = [IO.File]::Open($pathValue, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $result.stage = 'hash'
         $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($imageHandle)).ToLowerInvariant()
+        $result.sha256 = $digest
+        $result.stage = 'authenticode'
         $signature = Get-AuthenticodeSignature -LiteralPath $pathValue
+        $verifiedMicrosoft = $signature.Status -eq 'Valid' -and $null -ne $signature.SignerCertificate -and
+            $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cin
+                @('Microsoft Corporation', 'Microsoft Windows', 'Microsoft Windows Publisher')
+        $result.stage = 'identity'
         $originalName = $file.VersionInfo.OriginalFilename
         $after = Get-Item -LiteralPath $pathValue
         if ($after.Length -ne $file.Length -or $after.CreationTimeUtc -ne $file.CreationTimeUtc -or
             $after.LastWriteTimeUtc -ne $file.LastWriteTimeUtc) {
-            return $result
+            $result.reason = 'changed'; return $result
         }
         $result.sha256 = $digest
         $result.status = 'digest-only'
+        $result.stage = 'name'; $result.reason = 'not-matched'
         if ($pathValue -ieq $Rustc -and $file.Name -ieq 'rustc.exe') {
-            $result.name = 'rustc.exe'; $result.vendor = 'rust-project'; $result.status = 'qualified-compiler'
+            $result.name = 'rustc.exe'; $result.vendor = 'rust-project'; $result.status = 'qualified-compiler'; $result.stage = 'complete'; $result.reason = 'none'
         } elseif ($result.root -cin @('windows', 'program-files', 'program-files-x86') -and
-            $signature.Status -eq 'Valid' -and $null -ne $signature.SignerCertificate -and
-            $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cin
-                @('Microsoft Corporation', 'Microsoft Windows', 'Microsoft Windows Publisher') -and
+            $verifiedMicrosoft -and
             $file.Name -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.exe$' -and $originalName -ieq $file.Name) {
             # Publish only a signed public filename, never an arbitrary renamed
             # image. Unknown readable images retain a digest for comparison.
-            $result.name = $file.Name.ToLowerInvariant(); $result.vendor = 'microsoft'; $result.status = 'verified-public'
+            $result.name = $file.Name.ToLowerInvariant(); $result.vendor = 'microsoft'; $result.status = 'verified-public'; $result.stage = 'complete'; $result.reason = 'none'
+        }
+        if ($result.status -ceq 'digest-only') {
+            if ($result.root -cnotin @('windows', 'program-files', 'program-files-x86')) { $result.reason = 'non-public-root' }
+            elseif (!$verifiedMicrosoft) {
+                $result.stage = 'authenticode'; $result.reason = 'not-verified'
+            }
         }
         return $result
     } catch { return $result }
     finally { if ($imageHandle) { $imageHandle.Dispose() } }
 }
 
-function Assert-CompileBudget([Diagnostics.Stopwatch]$Clock) {
-    if ($Clock.ElapsedMilliseconds -ge 120000) { throw 'The compile-only fixture exceeded its existing case budget.' }
+function Assert-CompileBudget([Diagnostics.Stopwatch]$Clock, [long]$Limit = 120000) {
+    if ($Clock.ElapsedMilliseconds -ge $Limit) { throw 'The compile-only observation exhausted its available budget.' }
 }
 
 function Get-CompileProcessSnapshot([int]$ProcessId) {
@@ -68,15 +85,52 @@ function Get-CompileProcessSnapshot([int]$ProcessId) {
     catch { throw 'Compile census could not read the held process snapshot.' }
 }
 
+function Read-CompileWitnesses([string]$Path, [string]$Sid, [string]$SourceSha256) {
+    try {
+        $file = Get-Item -LiteralPath $Path
+        if ($file -isnot [IO.FileInfo] -or $file.Length -gt 32KB -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid witness file.' }
+        Assert-Owned $Path $Sid
+        $map = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+        if ($map.schema -cne 'windows-compile-identities-v1' -or $map.sid -cne $Sid -or
+            $map.sourceSha256 -cne $SourceSha256 -or $map.startedTicks -isnot [long] -or
+            $map.startedTicks -le 0 -or $map.startedTicks -ge [datetime]::MaxValue.Ticks -or
+            $map.identities.Count -gt 64) { throw 'Invalid witness header.' }
+        $known = @{}
+        $ordinals = [Collections.Generic.HashSet[int]]::new()
+        foreach ($item in $map.identities) {
+            if ($item.id -isnot [long] -and $item.id -isnot [int]) { throw 'Invalid witness ordinal.' }
+            if ($item.id -lt 1 -or $item.id -gt 64 -or !$ordinals.Add([int]$item.id) -or
+                ($item.processId -isnot [long] -and $item.processId -isnot [int]) -or
+                $item.processId -le 0 -or $item.processId -gt [int]::MaxValue -or
+                $item.bornTicks -isnot [long] -or $item.bornTicks -le 0 -or
+                $item.bornTicks -ge [datetime]::MaxValue.Ticks -or
+                $item.firstStage -cnotin @('before-compile', 'after-compile', 'after-host-owner')) {
+                throw 'Invalid witness identity.'
+            }
+            $key = [string]$item.processId + ':' + $item.bornTicks
+            if ($known.ContainsKey($key)) { throw 'Duplicate witness identity.' }
+            $known[$key] = $item
+        }
+        if ($ordinals.Count -ne $known.Count -or
+            ($known.Count -gt 0 -and ($ordinals | Measure-Object -Maximum).Maximum -ne $known.Count)) {
+            throw 'Noncontiguous witness ordinals.'
+        }
+        return [pscustomobject]@{
+            Started = [datetime]::new($map.startedTicks, [DateTimeKind]::Utc); Known = $known
+        }
+    } catch { throw 'The private compile identity record could not be verified.' }
+}
+
 function Write-CompileCensus([string]$Sid, [string]$Phase, [datetime]$Started, [hashtable]$Known,
-    [string]$TargetProfile, [string]$Rustc, [Diagnostics.Process]$Compiler, [Diagnostics.Stopwatch]$Clock) {
-    Assert-CompileBudget $Clock
+    [string]$TargetProfile, [string]$Rustc, [Diagnostics.Process]$Compiler, [Diagnostics.Stopwatch]$Clock, [long]$Limit = 120000) {
+    Assert-CompileBudget $Clock $Limit
     try { $items = @(Get-AccountProcesses $Sid) }
     catch { throw 'Compile census could not read the account process inventory.' }
     if ($items.Count -gt 64) { throw 'Compile census exceeded its identity bound.' }
     $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($item in $items) {
-        Assert-CompileBudget $Clock
+        Assert-CompileBudget $Clock $Limit
         $held = $null
         try {
             try {
@@ -115,7 +169,10 @@ function Write-CompileCensus([string]$Sid, [string]$Phase, [datetime]$Started, [
             $key = [string]$item.ProcessId + ':' + $current.CreationDate.ToUniversalTime().Ticks
             if (!$Known.ContainsKey($key)) {
                 if ($Known.Count -ge 64) { throw 'Compile census exceeded its cumulative identity bound.' }
-                $Known[$key] = [pscustomobject]@{ id = $Known.Count + 1; firstStage = $Phase }
+                $Known[$key] = [pscustomobject]@{
+                    id = $Known.Count + 1; firstStage = $Phase
+                    processId = [int]$item.ProcessId; bornTicks = $current.CreationDate.ToUniversalTime().Ticks
+                }
             }
             $parent = 'unverified'
             if ($current.ParentProcessId -eq $PID -and $current.CreationDate.ToUniversalTime() -ge $Started) {
@@ -134,7 +191,7 @@ function Write-CompileCensus([string]$Sid, [string]$Phase, [datetime]$Started, [
             })
         } finally { if ($held) { $held.Dispose() } }
     }
-    Assert-CompileBudget $Clock
+    Assert-CompileBudget $Clock $Limit
     Write-Output ('[windows-compile-processes] ' + (@{
         schema = 'windows-compile-processes-v1'; stage = $Phase; count = $rows.Count; processes = @($rows)
     } | ConvertTo-Json -Depth 6 -Compress))
@@ -223,6 +280,12 @@ function Invoke-CompileProbe([string]$Gateway, [string]$Root, [string]$TargetPro
         }
         $compilerImage = Get-CompileImage $Rustc $TargetProfile $Rustc
         $helperDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $helper).Hash.ToLowerInvariant()
+        # Private identity transport connects the parent's final held census to
+        # these phase ordinals. PID/SID/path values never enter the public rows.
+        @{
+            schema = 'windows-compile-identities-v1'; sid = $Sid; sourceSha256 = $SourceSha256
+            startedTicks = $started.Ticks; identities = @($known.Values | Sort-Object id)
+        } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Root 'compile-identities.json')
         Assert-CompileBudget $clock
         Write-Output ('[windows-compile-fixture] ' + (@{
             schema = 'windows-compile-fixture-v1'; compiled = $true; hostOwner = $true
