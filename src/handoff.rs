@@ -168,7 +168,7 @@ impl Producer {
         root: &Path,
         repo: &Repository,
         settings: &Settings,
-        timeout: Duration,
+        timeout: Option<f64>,
         plan: &mut ReviewPlan,
         signal: &AtomicUsize,
     ) -> io::Result<Self> {

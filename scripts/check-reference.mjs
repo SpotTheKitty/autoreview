@@ -50,11 +50,30 @@ with store:
                                          [binary, ["--version"], binary]]) {
     assert.equal(run(cmd, args).trimEnd(), "autoreview source-sha256:" + digest(readFileSync(executable)));
   }
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AUTOREVIEW_")));
+  for (const [flag, key, valid] of [
+    ["--engine-timeout-seconds", "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS", "٢.٥e+١"],
+    ["--max-review-passes", "AUTOREVIEW_MAX_REVIEW_PASSES", "2"],
+  ]) {
+    for (const [cmd, prefix] of [[python, ["-I", "-B", helper]], [binary, []]]) {
+      for (const [args, code] of [
+        [["--dry-run"], 2],
+        [[flag, "0", "--help"], 2],
+        [[flag, valid, "--help"], 0],
+      ]) {
+        const result = spawnSync(cmd, [...prefix, ...args], {
+          cwd: repo, env: { ...cleanEnv, [key]: "0" }, encoding: "utf8", timeout: 15000,
+        });
+        if (result.error) throw result.error;
+        assert.equal(result.status, code, `${release} ${flag} ${args.join(" ")}`);
+        if (code === 2) assert.ok(result.stderr.includes(flag));
+      }
+    }
+  }
   // Both releases reject fallback selections for any reviewer other than the
   // selected Claude before capture, vendor startup or status replacement.
   const fallbackStatus = join(root, "prior-fallback-status.json");
   const missingVendor = join(repo, "absent-reviewer");
-  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AUTOREVIEW_")));
   for (const [engine, switches, defaults] of [
     ["claude", ["--fallback-model", "codex=unused"], {}],
     ["codex", [], { AUTOREVIEW_FALLBACK_MODEL: "unused" }],

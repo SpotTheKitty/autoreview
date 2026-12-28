@@ -158,6 +158,28 @@ fn response(pass: &Value, model: &str, final_report: &str) -> Value {
 }
 
 #[test]
+fn guest_keeps_the_callers_timeout_in_seconds() {
+    let root = fixture();
+    for (argument, expected) in [("١_٠.٢٥e+١", 102.5), ("1e-12", 1e-12), ("1e20", 1e20)] {
+        let mut guest = Guest::start(
+            root.path(),
+            &[
+                "--mode",
+                "commit",
+                "--commit",
+                "HEAD",
+                "--engine-timeout-seconds",
+                argument,
+            ],
+        );
+        let pass = guest.pass(1);
+        assert_eq!(pass["engine_timeout_seconds"].as_f64(), Some(expected));
+        guest.send(&response(&pass, "selected", CLEAN));
+        guest.finish(0);
+    }
+}
+
+#[test]
 fn reviews_an_explicit_non_main_branch_base() {
     let root = fixture();
     git(root.path(), &["branch", "maintenance-base"]);

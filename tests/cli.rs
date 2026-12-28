@@ -144,6 +144,72 @@ fn help_and_missing_values_stop_before_repository_or_reviewer_access() {
 }
 
 #[test]
+fn timeout_and_pass_arguments_preserve_release_error_and_override_order() {
+    let dir = fixture(b"content", "sha1");
+    for (key, flag, valid, diagnostic) in [
+        (
+            "AUTOREVIEW_ENGINE_TIMEOUT_SECONDS",
+            "--engine-timeout-seconds",
+            "2.5",
+            "positive number",
+        ),
+        (
+            "AUTOREVIEW_MAX_REVIEW_PASSES",
+            "--max-review-passes",
+            "2",
+            "positive integer",
+        ),
+    ] {
+        let run = |default: &str, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_autoreview"))
+                .current_dir(dir.path())
+                .env(key, default)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for (default, args) in [
+            ("0", vec!["--dry-run"]),
+            (
+                "0",
+                vec!["guest", "stream-v1", "--mode", "commit", "--commit", "HEAD"],
+            ),
+            (valid, vec![flag, "0", "--help"]),
+            (
+                valid,
+                vec![flag, "fixture-invalid-value", flag, valid, "--version"],
+            ),
+        ] {
+            let out = run(default, &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                message.contains(flag) && message.contains(diagnostic),
+                "{message}"
+            );
+            assert!(!message.contains("fixture-invalid-value"));
+        }
+        assert!(run("0", &["--version"]).status.success());
+        assert!(
+            run(
+                "0",
+                &[
+                    flag,
+                    valid,
+                    "--mode",
+                    "commit",
+                    "--commit",
+                    "HEAD",
+                    "--dry-run"
+                ]
+            )
+            .status
+            .success()
+        );
+    }
+}
+
+#[test]
 fn captures_pinned_bytes_in_both_git_object_formats() {
     let original: Vec<u8> = (0_u8..=255).cycle().take(1024 * 1024 + 7).collect();
     let name = "nested/report [draft].txt";

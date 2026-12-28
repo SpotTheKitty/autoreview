@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 
 pub const REQUEST_LIMIT: u64 = 4_000_000;
 pub const RESULT_LIMIT: u64 = 2_000_000;
@@ -47,7 +46,7 @@ impl Passes {
 
     pub fn admit(
         settings: &Settings,
-        timeout: Duration,
+        timeout: Option<f64>,
         plan: &mut ReviewPlan,
         signal: &AtomicUsize,
     ) -> io::Result<Self> {
@@ -60,7 +59,7 @@ impl Passes {
             count: plan.len(),
             model: (!settings.model.is_empty()).then(|| settings.model.clone()),
             thinking: (!settings.thinking.is_empty()).then(|| settings.thinking.clone()),
-            timeout: (timeout != Duration::MAX).then_some(timeout.as_secs_f64()),
+            timeout,
         };
         // A later pass that cannot fit must never spend an earlier model call.
         for i in 0..passes.count {

@@ -19,7 +19,7 @@ struct Options {
     settings: reviewer::Settings,
     threshold: String,
     bin: PathBuf,
-    timeout: Duration,
+    timeout_seconds: Option<f64>,
     budget: usize,
     max_passes: usize,
     dry: bool,
@@ -47,10 +47,8 @@ impl Options {
     ) -> io::Result<Option<Self>> {
         let mut engine = env::var("AUTOREVIEW_ENGINE").unwrap_or_else(|_| "codex".into());
         let mut mode = "auto";
-        let timeout_env = env::var("AUTOREVIEW_ENGINE_TIMEOUT_SECONDS").ok();
-        let mut timeout = timeout_env.as_deref();
-        let pass_env = env::var("AUTOREVIEW_MAX_REVIEW_PASSES").ok();
-        let mut requested_passes = pass_env.as_deref();
+        let mut inherited_timeout = env::var("AUTOREVIEW_ENGINE_TIMEOUT_SECONDS").ok();
+        let mut inherited_passes = env::var("AUTOREVIEW_MAX_REVIEW_PASSES").ok();
         let mut model = Overrides::default();
         let mut thinking = Overrides::default();
         let mut fallback = Overrides::default();
@@ -81,7 +79,7 @@ impl Options {
             },
             threshold: env::var("AUTOREVIEW_MAX_PRIORITY").unwrap_or_else(|_| "P0".into()),
             bin: PathBuf::new(),
-            timeout: Duration::MAX,
+            timeout_seconds: None,
             budget: 512000,
             max_passes: usize::MAX,
             dry: false,
@@ -166,8 +164,14 @@ impl Options {
                 "--engine-stage-dir" => opt.settings.stage_dir = Some(nonblank()?.into()),
                 "--no-tools" => tools = false,
                 "--no-web-search" => opt.settings.web_search = false,
-                "--engine-timeout-seconds" => timeout = Some(nonblank()?),
-                "--max-review-passes" => requested_passes = Some(value()?),
+                "--engine-timeout-seconds" => {
+                    opt.timeout_seconds = Some(positive_timeout(value()?)?);
+                    inherited_timeout = None;
+                }
+                "--max-review-passes" => {
+                    opt.max_passes = positive_budget(flag, value()?)?;
+                    inherited_passes = None;
+                }
 
                 "--max-prompt-bytes" => opt.budget = positive_budget(flag, value()?)?,
                 "--preflight-output" => opt.preflight = Some(nonblank()?.into()),
@@ -203,8 +207,13 @@ impl Options {
                 ));
             }
         }
-        if let Some(value) = requested_passes {
-            opt.max_passes = positive_budget("--max-review-passes", value)?;
+        // The released parser validates explicit arguments in order. An unused
+        // environment default must not prevent a valid override or version probe.
+        if let Some(value) = inherited_passes {
+            opt.max_passes = positive_budget("--max-review-passes", &value)?;
+        }
+        if let Some(value) = inherited_timeout {
+            opt.timeout_seconds = Some(positive_timeout(&value)?);
         }
         opt.mode = match mode {
             "uncommitted" => "local",
@@ -216,10 +225,6 @@ impl Options {
             }
         }
         .into();
-        if let Some(raw) = timeout {
-            opt.timeout = Duration::try_from_secs_f64(raw.parse().map_err(io::Error::other)?)
-                .map_err(io::Error::other)?;
-        }
         if opt.preflight.is_some() != opt.preflight_repo.is_some() {
             return Err(io::Error::other(
                 "--preflight-output and --preflight-repo must be used together",
@@ -362,16 +367,53 @@ impl Options {
             ));
         }
         if !verdict::priority(&opt.threshold)
-            || opt.timeout.is_zero()
             || (matches!(selected, reviewer::Engine::Codex | reviewer::Engine::Claude)
                 && opt.settings.model.is_empty())
             || opt.settings.model.starts_with('-')
             || opt.settings.thinking.starts_with('-')
         {
-            return Err(io::Error::other("invalid priority, model or timeout"));
+            return Err(io::Error::other(
+                "invalid priority, model or thinking level",
+            ));
         }
         Ok(Some(opt))
     }
+}
+
+fn decimal_argument(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let value = value.trim();
+    if value.is_ascii() && !value.contains('_') {
+        return Some(value.into());
+    }
+    // The release parsers accept Unicode decimal digits and underscores
+    // between digits, including in a floating-point exponent.
+    let mut text = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    let mut last_was_digit = false;
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if !last_was_digit || chars.peek().and_then(|c| decimal_digit(*c)).is_none() {
+                return None;
+            }
+        } else {
+            let digit = decimal_digit(c);
+            last_was_digit = digit.is_some();
+            text.push(digit.map_or(c, |n| char::from(b'0' + n as u8)));
+        }
+    }
+    Some(text.into())
+}
+
+fn positive_timeout(value: &str) -> io::Result<f64> {
+    decimal_argument(value)
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--engine-timeout-seconds requires a positive number",
+            )
+        })
 }
 
 fn positive_budget(flag: &str, value: &str) -> io::Result<usize> {
@@ -381,18 +423,17 @@ fn positive_budget(flag: &str, value: &str) -> io::Result<usize> {
             format!("{flag} requires a positive integer"),
         )
     };
-    let value = value.trim();
+    let value = decimal_argument(value).ok_or_else(invalid)?;
     let mut total = 0usize;
-    for group in value.strip_prefix('+').unwrap_or(value).split('_') {
-        if group.is_empty() {
+    for byte in value.strip_prefix('+').unwrap_or(&value).bytes() {
+        if !byte.is_ascii_digit() {
             return Err(invalid());
         }
-        for c in group.chars() {
-            let digit = decimal_digit(c).ok_or_else(invalid)?;
-            // These options bound actual data. An upper bound beyond usize::MAX
-            // has the same effect as usize::MAX and never determines an allocation.
-            total = total.saturating_mul(10).saturating_add(digit as usize);
-        }
+        // An upper bound beyond usize::MAX has the same effect as usize::MAX
+        // and never determines an allocation.
+        total = total
+            .saturating_mul(10)
+            .saturating_add(usize::from(byte - b'0'));
     }
     if total == 0 {
         Err(invalid())
@@ -955,10 +996,21 @@ pub(crate) fn run_with_repository(
         candidate.evidence.len(),
         plan.len()
     );
+    // Guest requests carry the original floating-point limit. Only the local
+    // supervisor needs to round it to a representable, nonzero clock duration.
+    let timeout = opt.timeout_seconds.map_or(Duration::MAX, |seconds| {
+        Duration::try_from_secs_f64(seconds)
+            .unwrap_or(Duration::from_secs(u64::MAX))
+            .max(Duration::from_nanos(1))
+    });
     let mut runner = match (opt.handoff.as_deref(), stream_output) {
         (None, Some(output)) => {
-            let passes =
-                crate::guest_pass::Passes::admit(&opt.settings, opt.timeout, &mut plan, signal);
+            let passes = crate::guest_pass::Passes::admit(
+                &opt.settings,
+                opt.timeout_seconds,
+                &mut plan,
+                signal,
+            );
             match passes {
                 Ok(passes) => Backend::Stream(crate::guest_stream::Stream::new(passes, output)?),
                 Err(_) if reviewer::interrupted(signal).is_err() => {
@@ -978,7 +1030,7 @@ pub(crate) fn run_with_repository(
             root,
             &repo,
             &opt.settings,
-            opt.timeout,
+            opt.timeout_seconds,
             &mut plan,
             signal,
         ) {
@@ -995,7 +1047,7 @@ pub(crate) fn run_with_repository(
             ));
         }
     };
-    if let Err(f) = runner.preflight(&repo, signal, opt.timeout) {
+    if let Err(f) = runner.preflight(&repo, signal, timeout) {
         if opt.dry
             || (matches!(engine, reviewer::Engine::OpenClaw | reviewer::Engine::Amp)
                 && f.signal == 0)
@@ -1077,7 +1129,7 @@ pub(crate) fn run_with_repository(
             let mut attempt = None;
             let outcome = runner.run(
                 &prompt,
-                opt.timeout,
+                timeout,
                 signal,
                 &mut attempt,
                 &mut status.effective_models,
