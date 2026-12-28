@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -18,17 +20,38 @@ const signature = createHmac("sha256", "local mock issuer")
   .digest("base64url");
 const idToken = [head, payload, signature].join(".");
 
-export function loginEndpoints(req, res, state) {
+async function replyWhileLocked(shim, reply) {
+  const holder = spawn(shim, ["hold-file-login"], { stdio: ["pipe", "pipe", "inherit"], timeout: 15000 });
+  const exited = once(holder, "exit");
+  try {
+    const [data] = await Promise.race([
+      once(holder.stdout, "data"),
+      exited.then(() => { throw new Error("unable to establish the shared Codex file lock"); }),
+    ]);
+    assert.equal(data.toString().trim(), "held");
+    await reply();
+  } finally {
+    if (holder.exitCode === null && holder.signalCode === null) holder.stdin.end("x");
+    const [code] = await exited;
+    assert.equal(code, 0, "Codex file lock witness failed");
+  }
+}
+
+export async function loginEndpoints(req, res, state) {
   if (req.url === "/oauth/token") {
     assert.equal(req.method, "POST");
     state.refresh++;
-    res.writeHead(200, { "Content-Type": "application/json" }).end(
-      JSON.stringify({
+    const reply = () => {
+      const finished = once(res, "finish");
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
         id_token: idToken,
         access_token: "fixture-refreshed",
         refresh_token: "fixture-rotated",
-      }),
-    );
+      }));
+      return finished;
+    };
+    if (state.lockWitness) await replyWhileLocked(state.lockWitness, reply);
+    else await reply();
     return true;
   }
   if (req.url === "/backend-api/wham/config/bundle") {
@@ -57,7 +80,7 @@ export function loginEndpoints(req, res, state) {
   return false;
 }
 
-export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, requests }) {
+export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, requests, shim }) {
   const external = join(home, ".codex");
   mkdirSync(external);
   const auth = join(external, "auth.json"),
@@ -122,7 +145,9 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
       last_refresh: "2001-01-01T00:00:00Z",
     });
     const refresh = state.refresh;
+    state.lockWitness = shim;
     result = await review("login-refresh");
+    delete state.lockWitness;
     assert.equal(result.code, 0, result.diagnostic);
     assert.ok(state.refresh > refresh);
     assert.equal(JSON.parse(readFileSync(auth)).tokens.refresh_token, "fixture-rotated");
@@ -215,6 +240,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         codex_file_login: true,
         isolated_file_login_requests: observed,
         managed_policy_denial: true,
+        shared_file_login_lock: true,
         credential_refresh_persisted: true,
         ephemeral_exec: true,
         isolated_ephemeral_requests: ephemeralRequests,
@@ -223,6 +249,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
       }),
     );
   } finally {
+    delete state.lockWitness;
     delete state.checkInstructions;
     rmSync(callerInstructions, { force: true });
     delete env.CODEX_HOME;

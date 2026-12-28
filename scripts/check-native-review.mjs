@@ -89,7 +89,7 @@ const server=createServer(async(req,res)=>{
   try {
     if (req.url==="/oauth/token" || req.url==="/backend-api/wham/config/bundle") {
       assert.equal(readFileSync(join(root,"vendor.log"),"utf8"),"exec","preflight used the saved identity");
-      if(loginEndpoints(req,res,loginState)) return;
+      if(await loginEndpoints(req,res,loginState)) return;
     }
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     const loginCase=readFileSync(behavior,"utf8");
@@ -254,7 +254,7 @@ const server=createServer(async(req,res)=>{
       res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
     }
     res.end();
-  }catch(e){fixtureError=e;res.writeHead(500).end();}
+  }catch(e){fixtureError=e;if(!res.writableEnded) res.writeHead(500).end();}
 });
 
 try {
@@ -369,7 +369,7 @@ try {
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
-  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
+  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests,shim});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});

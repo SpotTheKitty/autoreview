@@ -8,6 +8,7 @@ use std::process::Command;
 pub struct Login {
     source: PathBuf,
     linked: bool,
+    lock_identity: Option<same_file::Handle>,
     policy: Policy,
     #[cfg(target_os = "linux")]
     keyring_env: Vec<(&'static str, std::ffi::OsString)>,
@@ -53,7 +54,7 @@ fn keyring_environment(repo: &Repository) -> Vec<(&'static str, std::ffi::OsStri
     values
 }
 
-fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+fn open_regular(path: &Path) -> io::Result<Option<fs::File>> {
     let mut open = fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -63,6 +64,12 @@ fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
             (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
         );
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        open.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = match open.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -71,6 +78,21 @@ fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Codex profile requires regular files"));
     }
+    Ok(Some(file))
+}
+
+fn file_lock(repo: &Repository, source: &Path) -> io::Result<Option<same_file::Handle>> {
+    let path = source.join("auth.lock");
+    repo.require_external(&path)?;
+    open_regular(&path)?
+        .map(same_file::Handle::from_file)
+        .transpose()
+}
+
+fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
     let mut data = Vec::new();
     file.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
@@ -162,6 +184,7 @@ impl Login {
             source: source.to_owned(),
             policy: policy(config)?,
             linked: false,
+            lock_identity: None,
             #[cfg(target_os = "linux")]
             keyring_env: Vec::new(),
         };
@@ -190,19 +213,25 @@ impl Login {
                 if !serde_json::from_slice::<Value>(&data).is_ok_and(|v| v.is_object()) {
                     return Err(io::Error::other("invalid Codex auth.json"));
                 }
-                // Codex locks the resolved destination and atomically replaces
-                // it on refresh. Copying it would lose the operator's new login.
-                let target = private_home.join("auth.json");
-                #[cfg(unix)]
-                let link = std::os::unix::fs::symlink(&original, target);
-                #[cfg(windows)]
-                let link = std::os::windows::fs::symlink_file(&original, target);
-                link.map_err(|e| {
-                    io::Error::other(format!(
-                        "unable to isolate Codex file login with a symbolic link ({:?})",
-                        e.kind()
-                    ))
-                })?;
+                login.lock_identity = file_lock(repo, source)?;
+                // Codex atomically replaces the resolved auth.json but opens auth.lock
+                // under CODEX_HOME. Both names must reach the operator's store.
+                for name in ["auth.json", "auth.lock"] {
+                    #[cfg(unix)]
+                    let link =
+                        std::os::unix::fs::symlink(source.join(name), private_home.join(name));
+                    #[cfg(windows)]
+                    let link = std::os::windows::fs::symlink_file(
+                        source.join(name),
+                        private_home.join(name),
+                    );
+                    link.map_err(|e| {
+                        io::Error::other(format!(
+                            "unable to isolate Codex file login with a symbolic link ({:?})",
+                            e.kind()
+                        ))
+                    })?;
+                }
                 true
             }
         };
@@ -252,7 +281,9 @@ impl Login {
         }
         // Codex derives keyring namespaces from the resolved home. A directory
         // replaced by a symlink can select another account under identical TOML.
-        if self.policy.store != "file" && self.source.canonicalize()? != self.source {
+        if (self.linked || self.policy.store != "file")
+            && self.source.canonicalize()? != self.source
+        {
             return Err(io::Error::other(
                 "Codex credential namespace changed during review",
             ));
@@ -275,18 +306,23 @@ impl Login {
         if !valid {
             return Err(io::Error::other("Codex login source changed"));
         }
+        if self.linked {
+            let current = file_lock(repo, &self.source)?;
+            if self.lock_identity.is_some() && self.lock_identity != current {
+                return Err(io::Error::other(
+                    "Codex file login lock changed during review",
+                ));
+            }
+        }
         Ok(())
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn same_policy_cannot_redirect_keyring_namespace() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
+    fn repository(base: &Path) -> Repository {
         let workspace = base.join("repo");
         assert!(
             Command::new("git")
@@ -296,7 +332,77 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let repo = Repository::open(&workspace).unwrap();
+        Repository::open(&workspace).unwrap()
+    }
+
+    #[test]
+    fn reviews_share_the_operator_lock_from_first_creation_through_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let repo = repository(&base);
+        let source = base.join("operator");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("auth.json"), "{}").unwrap();
+        let config = toml::Table::new();
+        let stage = |home: &Path| Login::stage(&repo, &source, home, &config);
+        let lock = source.join("auth.lock");
+        let first = tempfile::tempdir_in(&base).unwrap();
+        let a = stage(first.path()).unwrap();
+        assert!(!lock.exists());
+        a.verify(&repo).unwrap();
+        let mut open = fs::OpenOptions::new();
+        open.read(true).write(true);
+        let writer = open
+            .create(true)
+            .truncate(false)
+            .open(first.path().join("auth.lock"))
+            .unwrap();
+        assert!(lock.symlink_metadata().unwrap().is_file());
+        fs2::FileExt::lock_exclusive(&writer).unwrap();
+        let second = tempfile::tempdir_in(&base).unwrap();
+        let b = stage(second.path()).unwrap();
+        for path in [&lock, &second.path().join("auth.lock")] {
+            let reader = open.create(false).open(path).unwrap();
+            assert_eq!(
+                fs2::FileExt::try_lock_exclusive(&reader)
+                    .unwrap_err()
+                    .raw_os_error(),
+                fs2::lock_contended_error().raw_os_error(),
+            );
+        }
+        drop(writer);
+        drop(first);
+        drop(second);
+        a.verify(&repo).unwrap();
+        b.verify(&repo).unwrap();
+        assert!(lock.is_file());
+        fs::rename(&lock, source.join("original.lock")).unwrap();
+        fs::write(&lock, "").unwrap();
+        assert!(b.verify(&repo).is_err());
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let refused = tempfile::tempdir_in(&base).unwrap();
+        assert!(stage(refused.path()).is_err());
+        assert!(a.verify(&repo).is_err());
+        fs::remove_dir(&lock).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source.join("original.lock"), &lock).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(source.join("original.lock"), &lock).unwrap();
+        assert!(stage(refused.path()).is_err());
+        assert!(a.verify(&repo).is_err());
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(refused.path().join("auth.lock")).unwrap();
+        assert!(stage(refused.path()).is_err());
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_policy_cannot_redirect_keyring_namespace() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let repo = repository(&base);
         let source = base.join("operator");
         let moved = base.join("moved");
         fs::create_dir(&source).unwrap();

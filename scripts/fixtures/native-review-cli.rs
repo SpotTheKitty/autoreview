@@ -12,6 +12,28 @@ fn run(command: &mut Command) -> ! {
     #[cfg(windows)]
     std::process::exit(command.status().unwrap().code().unwrap_or(1));
 }
+
+// Hold the synthetic operator lock across the genuine OAuth reply. A second
+// open through the staged home must encounter that same kernel lock.
+fn hold_file_login() {
+    use std::fs::OpenOptions;
+    use std::path::Path;
+    let external = Path::new(env!("TEST_BEHAVIOR")).parent().unwrap().join("operator-home/.codex");
+    let runtime = fs::read_to_string(env!("TEST_RUNTIME")).unwrap();
+    let mut open = OpenOptions::new();
+    open.read(true).write(true);
+    let holder = open.create(true).truncate(false).open(external.join("auth.lock")).unwrap();
+    holder.lock().unwrap();
+    let before = fs::read(external.join("auth.json")).unwrap();
+    let private = open.create(false).open(Path::new(&runtime).join("codex/auth.lock")).unwrap();
+    assert!(matches!(private.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "private Codex home must contend on the held operator lock");
+    println!("held");
+    io::stdout().flush().unwrap();
+    io::stdin().read_exact(&mut [0u8]).unwrap();
+    assert!(fs::read(external.join("auth.json")).unwrap() == before,
+            "Codex persisted credentials before the operator released the lock");
+}
 #[cfg(windows)]
 fn measure_native(args: &[std::ffi::OsString]) -> ! {
     use std::os::windows::io::AsRawHandle;
@@ -106,6 +128,9 @@ fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
 }
 fn main() {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "hold-file-login") {
+        return hold_file_login();
+    }
     let exe = env::current_exe().unwrap();
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "measure-native") {
