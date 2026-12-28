@@ -109,7 +109,7 @@ jobs:
           $ancestor = $pwsh
           while ($null -ne $ancestor) {
             if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'PowerShell ancestry must be physical.' }
-            $ancestor = if ($ancestor.PSIsContainer) { $ancestor.Parent } else { $ancestor.Directory }
+            $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
           }
           $signature = Get-AuthenticodeSignature -LiteralPath $pwsh.FullName
           if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
