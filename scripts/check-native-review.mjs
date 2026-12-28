@@ -506,7 +506,8 @@ try {
       // Invoke the tagged helper by absolute path without changing the
       // operator PATH used by the native comparison.
       const python = execFileSync(process.env.PYTHON || (win ? "python" : "python3"),
-        ["-I", "-c", "import sys; print(sys.executable)"], {encoding: "utf8"}).trim();
+        ["-I", "-c", "import sys; sys.stdout.buffer.write(sys.executable.encode('utf-8'))"],
+        {encoding: "utf8"});
       launchers.unshift([python, "-I", "-B", resolve(oracles[released])]);
     }
     for (const launcher of launchers) {
