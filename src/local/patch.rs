@@ -1,5 +1,59 @@
 //! Frame one raw/numstat entry's patch body without retaining whole Git lines.
 use std::io::{self, BufRead, Read};
+use std::process::{ChildStdout, Stdio};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
+pub(super) fn git_stream<T: Send>(
+    repo: &crate::commit::Repository,
+    args: &[&str],
+    signal: &AtomicUsize,
+    consume: impl FnOnce(ChildStdout) -> io::Result<T> + Send,
+) -> io::Result<T> {
+    const POLL: Duration = Duration::from_millis(20);
+    super::capture_active(signal)?;
+    let mut cmd = repo.git_command();
+    cmd.args(args).stdout(Stdio::piped());
+    let mut child = crate::reviewer::owned_command(cmd).spawn()?;
+    let stdout = child.stdout().take().expect("piped Git diff");
+    thread::scope(|scope| {
+        // Reading a paused pipe cannot observe a process-directed interrupt.
+        // Retain the group/job handle here until the reader and producer finish.
+        let result = (|| {
+            let (send, receive) = mpsc::sync_channel(1);
+            thread::Builder::new().spawn_scoped(scope, move || {
+                let _ = send.send(consume(stdout));
+            })?;
+            let value = loop {
+                super::capture_active(signal)?;
+                match receive.recv_timeout(POLL) {
+                    Ok(value) => break value?,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::other("Git diff reader stopped"));
+                    }
+                }
+            };
+            while !crate::reviewer::group_leader_exited(&mut *child)? {
+                super::capture_active(signal)?;
+                thread::sleep(POLL);
+            }
+            Ok(value)
+        })();
+        // Close the owned producers before the scoped reader is joined, including
+        // on a parse error while another Git process still holds the write end.
+        crate::reviewer::stop_owned_group(&mut *child)?;
+        let status = child.inner_mut().wait()?;
+        super::capture_active(signal)?;
+        let value = result?;
+        if !status.success() {
+            return Err(io::Error::other(format!("git diff failed ({status})")));
+        }
+        Ok(value)
+    })
+}
 
 pub(super) struct Units<R> {
     input: R,

@@ -7,14 +7,66 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, broker-retirement, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
+        options: [command, duplex, protected-skill, components, components-c, broker-retirement, capture-holder, capture-upgrade, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
 
 permissions:
   contents: read
 
 jobs:
+  capture-upgrade:
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && inputs.suite == 'capture-upgrade'
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: qualification
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/check-capture-upgrade.mjs
+            /scripts/fixtures/capture-upgrade.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: 4c846a0888237bb5d255af8c4f21b62acf30b82e # v2026.12.22
+          path: tagged
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/openclaw
+          ref: 3aa465a311951a1a4f38a74dbdfb7f49a781e789 # Windows capture PR
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+          architecture: arm64
+          package-manager-cache: false
+      - uses: ./candidate/.github/actions/setup-pnpm-store-cache
+        with:
+          package-manager-file: candidate/package.json
+          node-version: 24.24.0
+          cache-mode: "off"
+      - name: Install each frozen source runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($tree in @('tagged','candidate')) {
+            pnpm --dir $tree --filter 'openclaw...' install --frozen-lockfile --ignore-scripts
+          }
+      - name: Reopen the tagged installation on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((node -p "process.platform + '/' + process.arch") -cne 'win32/arm64') {
+            throw 'Native Windows ARM64 Node is required.'
+          }
+          node qualification/scripts/check-capture-upgrade.mjs tagged candidate
   mxc:
-    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main'
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && inputs.suite != 'capture-upgrade'
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:

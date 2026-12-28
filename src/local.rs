@@ -13,9 +13,10 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Version {
     pub id: String,
     pub body: Option<Span>,
@@ -44,7 +45,19 @@ impl Version {
         if size > limit {
             return Err(mixed::capacity());
         }
-        repo.copy_blob(&mut store.spool, size, oid, |_| {})?;
+        let signal = store.signal;
+        patch::git_stream(repo, &["cat-file", "blob", oid], signal, |input| {
+            crate::commit::append_blob(
+                &mut store.spool,
+                crate::commit::CancelReader {
+                    inner: input,
+                    check: || capture_active(signal),
+                },
+                size,
+                oid,
+                |_| {},
+            )
+        })?;
         Ok(Self {
             id: format!("git:{oid}:{mode}"),
             body: Some(store.since(start)),
@@ -72,7 +85,10 @@ impl Version {
             start.saturating_add(usize::try_from(meta.len()).map_err(io::Error::other)?);
         let copied = store.spool.append_text_with_limit(
             crate::spool::TextKind::Source,
-            file,
+            crate::commit::CancelReader {
+                inner: file,
+                check: || capture_active(store.signal),
+            },
             offset_limit,
             |bytes| hash.update(bytes),
         )?;
@@ -98,7 +114,6 @@ fn text(data: Vec<u8>) -> io::Result<String> {
     Ok(s)
 }
 
-#[derive(PartialEq, Eq)]
 pub struct Record {
     pub id: String,
     pub base: Version,
@@ -116,7 +131,7 @@ impl Record {
         c: &Change,
         patches: (&Span, &Span),
         working: Version,
-        capture: mixed::Capture<'_>,
+        capture: mixed::Capture<'_, '_>,
     ) -> io::Result<Self> {
         let mixed::Capture { store, budget } = capture;
         // Re-adding text after a staged binary removal still establishes
@@ -159,7 +174,7 @@ impl Record {
         }
         for patch in [staged_patch, working_patch] {
             hash.update(b", \"");
-            patch.visit(|part| {
+            patch.visit(store.signal, |part| {
                 let quoted = ascii_json(part);
                 hash.update(&quoted.as_bytes()[1..quoted.len() - 1]);
                 Ok(())
@@ -178,7 +193,13 @@ impl Record {
         })
     }
 
-    fn append_context(&self, path: &str, evidence: &mut Spool, available: usize) -> io::Result<()> {
+    fn append_context(
+        &self,
+        path: &str,
+        evidence: &mut Spool,
+        available: usize,
+        signal: &AtomicUsize,
+    ) -> io::Result<()> {
         let suffix = evidence.len();
         let opening = format!(
             "\nMixed source {} record_id={}\n",
@@ -205,7 +226,7 @@ impl Record {
         for (label, version) in bodies {
             evidence.append(&format!("{label} source_id={}\n", version.id))?;
             if let Some(body) = &version.body {
-                body.append_to(evidence)?;
+                body.append_to(evidence, signal)?;
             } else {
                 evidence.append("(absent)")?;
             }
@@ -213,13 +234,32 @@ impl Record {
         }
         evidence.append(&base_header)?;
         self.index_removed
-            .append_json(self.base.body.as_ref(), evidence)?;
+            .append_json(self.base.body.as_ref(), evidence, signal)?;
         evidence.append(index_header)?;
         self.working_removed
-            .append_json(self.index.body.as_ref(), evidence)?;
+            .append_json(self.index.body.as_ref(), evidence, signal)?;
         evidence.append("\n")?;
         debug_assert_eq!(size, evidence.len() - suffix);
         Ok(())
+    }
+
+    pub fn matches(&self, other: &Self, signal: &AtomicUsize) -> io::Result<bool> {
+        if self.id != other.id {
+            return Ok(false);
+        }
+        for (a, b) in [
+            (&self.base, &other.base),
+            (&self.index, &other.index),
+            (&self.working, &other.working),
+        ] {
+            if a.id != b.id || !mixed::same_spans(&a.body, &b.body, signal)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.index_removed.matches(&other.index_removed, signal)?
+            && self
+                .working_removed
+                .matches(&other.working_removed, signal)?)
     }
 
     pub fn source(&self, index: bool, removed: bool) -> &Version {
@@ -277,6 +317,7 @@ impl Change {
         patches: &Spool,
         target: &mut Spool,
         total_prompt_bytes: usize,
+        signal: &AtomicUsize,
     ) -> io::Result<()> {
         let range = match &self.patch {
             Patch::Bounded(body) => return target.append(body),
@@ -286,7 +327,10 @@ impl Change {
         source.seek(io::SeekFrom::Start(range.start as u64))?;
         let count = target.append_text_with_limit(
             crate::spool::TextKind::Source,
-            source.take(range.len() as u64),
+            crate::commit::CancelReader {
+                inner: source.take(range.len() as u64),
+                check: || capture_active(signal),
+            },
             total_prompt_bytes,
             |_| {},
         )?;
@@ -464,14 +508,15 @@ fn queue_header(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<QueueE
     Ok(result)
 }
 
-struct PatchStore {
+struct PatchStore<'a> {
+    signal: &'a AtomicUsize,
     spool: Spool,
     remaining: usize,
     max_prompt_bytes: usize,
     total_prompt_bytes: usize,
 }
 
-impl PatchStore {
+impl PatchStore<'_> {
     fn tracked(
         &mut self,
         repo: &Repository,
@@ -506,11 +551,18 @@ impl PatchStore {
         }
         // Keep each header paired with its producing Git pipe. Knowing both path
         // queues before reading bodies admits large ordinary text without a second diff.
-        repo.stream(&staged_args, None, |input| {
-            let mut index_input = BufReader::new(input);
+        let signal = self.signal;
+        patch::git_stream(repo, &staged_args, signal, |input| {
+            let mut index_input = BufReader::new(crate::commit::CancelReader {
+                inner: input,
+                check: || capture_active(signal),
+            });
             let index_entries = queue_header(&mut index_input, limit)?;
-            repo.stream(&working_args, None, |input| {
-                let mut working_input = BufReader::new(input);
+            patch::git_stream(repo, &working_args, signal, |input| {
+                let mut working_input = BufReader::new(crate::commit::CancelReader {
+                    inner: input,
+                    check: || capture_active(signal),
+                });
                 let working_entries = queue_header(&mut working_input, limit)?;
                 let staged_by_path: BTreeMap<_, _> =
                     index_entries.iter().map(|e| (e.path.as_str(), e)).collect();
@@ -523,6 +575,7 @@ impl PatchStore {
                     .map(|path| (*path).to_owned())
                     .collect();
                 for entry in &working_entries {
+                    capture_active(signal)?;
                     let Some(staged) = staged_by_path.get(entry.path.as_str()) else {
                         continue;
                     };
@@ -1433,6 +1486,13 @@ pub struct ChangeCounts {
     pub untracked: usize,
 }
 
+fn capture_active(signal: &AtomicUsize) -> io::Result<()> {
+    if signal.load(Ordering::Acquire) != 0 {
+        return Err(io::Error::other("local source capture interrupted"));
+    }
+    Ok(())
+}
+
 pub fn capture(
     repo: &Repository,
     base: String,
@@ -1440,7 +1500,9 @@ pub fn capture(
     limit: usize,
     max_prompt_bytes: usize,
     total_prompt_bytes: usize,
+    signal: &AtomicUsize,
 ) -> io::Result<Candidate> {
+    capture_active(signal)?;
     let projected_autocrlf = repo.projected_autocrlf()?;
     let LocalGit {
         dir: tmp, links, ..
@@ -1472,6 +1534,7 @@ pub fn capture(
         !crate::path_policy::sensitive(path, false, true) && !repo.root.join(path).is_symlink()
     });
     let mut patches = PatchStore {
+        signal,
         spool: Spool::new(&repo.root)?,
         remaining: limit,
         max_prompt_bytes,
@@ -1520,7 +1583,7 @@ pub fn capture(
     if paths.is_empty() && omitted == (0, 0) {
         evidence.append(&format!("# Selected Local Scope\nbase: {base}\nZero selected changes: base, index and working tree agree; no untracked inputs.\n"))?;
     }
-    let mut sources = Store::new(&repo.root)?;
+    let mut sources = Store::new(&repo.root, signal)?;
     let patch_reader = std::sync::Arc::new(std::sync::Mutex::new(patches.spool.reader()?));
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
@@ -1585,14 +1648,14 @@ pub fn capture(
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
             c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
-            c.append_patch(&patches.spool, &mut evidence, total_prompt_bytes)?;
+            c.append_patch(&patches.spool, &mut evidence, total_prompt_bytes, signal)?;
         }
         let untracked_section = if new {
             let content = working
                 .as_ref()
                 .and_then(|v| v.body.as_ref())
                 .ok_or_else(|| io::Error::other("untracked file disappeared"))?
-                .bounded_string(remaining)?;
+                .bounded_string(remaining, signal)?;
             use std::fmt::Write;
             let mut section = format!("# Untracked File\npath: {}", ascii_json(path));
             let lines = content
@@ -1633,7 +1696,7 @@ pub fn capture(
             if let Some(section) = &untracked_section {
                 evidence.append(section)?;
             } else if let Some(change) = b {
-                change.append_patch(&patches.spool, &mut evidence, total_prompt_bytes)?;
+                change.append_patch(&patches.spool, &mut evidence, total_prompt_bytes, signal)?;
             }
         }
         if let Some(c) = a.filter(|_| new || b.is_some()) {
@@ -1675,6 +1738,7 @@ pub fn capture(
                 path,
                 &mut evidence,
                 max_prompt_bytes.min(total_prompt_bytes.saturating_sub(suffix)),
+                signal,
             )?;
         }
         let span_bytes = evidence.len() - start;
@@ -1710,6 +1774,25 @@ pub fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture(
+        repo: &Repository,
+        base: String,
+        explicit: bool,
+        limit: usize,
+        prompt_budget: usize,
+        capacity: usize,
+    ) -> io::Result<Candidate> {
+        super::capture(
+            repo,
+            base,
+            explicit,
+            limit,
+            prompt_budget,
+            capacity,
+            &AtomicUsize::new(0),
+        )
+    }
     use std::process::Command;
 
     fn git(repo: &Path, args: &[&str]) {
@@ -1757,6 +1840,7 @@ mod tests {
             .unwrap()
             .dir;
         let mut store = PatchStore {
+            signal: &AtomicUsize::new(0),
             spool: Spool::new(root).unwrap(),
             remaining: limit,
             max_prompt_bytes: limit,
@@ -2152,22 +2236,23 @@ mod tests {
             ]
         );
         assert_eq!(result.mixed.len(), 2);
+        let active = AtomicUsize::new(0);
         let m = &result.mixed["mixed.js"];
         assert_eq!(
             m.index_removed
-                .row(1, m.base.body.as_ref().unwrap())
+                .row(1, m.base.body.as_ref().unwrap(), &active)
                 .unwrap()
                 .unwrap()
-                .bounded_string(64)
+                .bounded_string(64, &active)
                 .unwrap(),
             "// base"
         );
         assert_eq!(
             m.working_removed
-                .row(1, m.index.body.as_ref().unwrap())
+                .row(1, m.index.body.as_ref().unwrap(), &active)
                 .unwrap()
                 .unwrap()
-                .bounded_string(64)
+                .bounded_string(64, &active)
                 .unwrap(),
             "// index α"
         );
@@ -2179,7 +2264,7 @@ mod tests {
                 .body
                 .as_ref()
                 .unwrap()
-                .bounded_string(64)
+                .bounded_string(64, &active)
                 .unwrap(),
             "// working β\n"
         );

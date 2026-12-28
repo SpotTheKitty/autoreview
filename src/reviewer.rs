@@ -1165,6 +1165,40 @@ fn only_exited_leader(id: u32) -> bool {
     count == 1 && members[0] == id as i32
 }
 
+pub(crate) fn owned_command(cmd: Command) -> StdCommandWrap {
+    let mut wrapped = StdCommandWrap::from(cmd);
+    #[cfg(unix)]
+    wrapped.wrap(ProcessGroup::leader());
+    #[cfg(windows)]
+    wrapped.wrap(JobObject);
+    wrapped
+}
+
+pub(crate) fn group_leader_exited(child: &mut dyn StdChildWrapper) -> io::Result<bool> {
+    #[cfg(unix)]
+    return exited_without_reaping(child.id());
+    #[cfg(windows)]
+    return child.inner_mut().try_wait().map(|status| status.is_some());
+}
+
+pub(crate) fn stop_owned_group(child: &mut dyn StdChildWrapper) -> io::Result<()> {
+    // The group has an unreaped leader on POSIX; Windows retains the job
+    // handle across process exit. Neither cleanup targets a reused PID.
+    let cleanup = child.start_kill();
+    if let Err(err) = cleanup {
+        let gone = err.raw_os_error() == Some(3);
+        #[cfg(target_os = "macos")]
+        let gone = gone
+            || (err.kind() == io::ErrorKind::PermissionDenied && only_exited_leader(child.id()));
+        if !gone {
+            let _ = child.inner_mut().kill();
+            let _ = child.inner_mut().wait();
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub fn discovered_base(
     cmd: Command,
     runtime: &Path,
@@ -1370,12 +1404,7 @@ fn supervise(
     if let Some(log) = &diagnostics {
         cmd.stderr(log.reopen().map_err(problem)?);
     }
-    let mut wrapped = StdCommandWrap::from(cmd);
-    #[cfg(unix)]
-    wrapped.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(JobObject);
-    let mut child = wrapped.spawn().map_err(problem)?;
+    let mut child = owned_command(cmd).spawn().map_err(problem)?;
     let mut mode = mode;
     if let Output::Codex(out, _, display) = &mut mode {
         **out = Some(usage(None, false));
@@ -1393,10 +1422,7 @@ fn supervise(
         }
         // Observe exit before reading the final captured bytes. A short-lived
         // child can finish a last row between the preceding poll and its exit.
-        #[cfg(unix)]
-        let done = exited_without_reaping(child.id());
-        #[cfg(windows)]
-        let done = child.inner_mut().try_wait().map(|s| s.is_some());
+        let done = group_leader_exited(&mut *child);
         let eof = matches!(done, Ok(true));
         if let Some(log) = &mut diagnostics {
             match log.as_file().metadata() {
@@ -1478,21 +1504,10 @@ fn supervise(
         let _ = child.signal(signal_hook::consts::SIGTERM);
         thread::sleep(Duration::from_millis(150));
     }
-    // The group has an unreaped leader on POSIX; Windows retains the job
-    // handle across process exit. Neither cleanup targets a reused PID.
-    let cleanup = child.start_kill();
-    if let Err(err) = cleanup {
-        let gone = err.raw_os_error() == Some(3);
-        #[cfg(target_os = "macos")]
-        let gone = gone
-            || (err.kind() == io::ErrorKind::PermissionDenied && only_exited_leader(child.id()));
-        if !gone {
-            eprintln!("reviewer process cleanup: {err}");
-            let _ = child.inner_mut().kill();
-            let _ = child.inner_mut().wait();
-            return Err(Failure::new("process_cleanup"));
-        }
-    }
+    stop_owned_group(&mut *child).map_err(|err| {
+        eprintln!("reviewer process cleanup: {err}");
+        Failure::new("process_cleanup")
+    })?;
     let status = child.inner_mut().wait().map_err(problem)?;
     if let Output::LoginStatus(missing) = mode {
         interrupted(signal)?;

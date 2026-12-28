@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +47,7 @@ fn attribution_error(
     a: Option<&Attribution>,
     record: &Record,
     line: u64,
+    signal: &AtomicUsize,
 ) -> io::Result<Option<&'static str>> {
     let Some(a) = a else {
         return Ok(Some("mixed path requires explicit source attribution"));
@@ -68,19 +70,19 @@ fn attribution_error(
         } else {
             &record.working_removed
         };
-        let Some(row) = transition.row(line, body)? else {
+        let Some(row) = transition.row(line, body, signal)? else {
             return Ok(Some(
                 "anchor is not a genuinely removed line of this transition",
             ));
         };
         row
     } else {
-        let Some(row) = body.line(line)? else {
+        let Some(row) = body.line(line, signal)? else {
             return Ok(Some("source anchor line is out of range"));
         };
         row
     };
-    Ok((!row.matches_excerpt(a.column, &a.excerpt)?)
+    Ok((!row.matches_excerpt(a.column, &a.excerpt, signal)?)
         .then_some("source anchor excerpt does not match exactly at line/column"))
 }
 
@@ -91,15 +93,25 @@ pub fn priority(s: &str) -> bool {
     matches!(s, "P0" | "P1" | "P2" | "P3")
 }
 
+pub struct SourceScope<'a> {
+    pub mixed: &'a BTreeMap<String, Record>,
+    pub records: &'a BTreeSet<String>,
+    pub signal: &'a AtomicUsize,
+}
+
 pub fn classify(
     payload: &[u8],
     repo: &Path,
     paths: &BTreeSet<String>,
-    mixed: &BTreeMap<String, Record>,
+    scope: SourceScope<'_>,
     threshold: &str,
-    records: &BTreeSet<String>,
     single_line_paths: &BTreeSet<String>,
 ) -> io::Result<(Value, bool)> {
+    let SourceScope {
+        mixed,
+        records,
+        signal,
+    } = scope;
     let provider: Provider = serde_json::from_slice(payload)?;
     let mut report: Value = serde_json::from_slice(payload)?;
     let invalid = || io::Error::other("invalid terminal review report");
@@ -170,7 +182,12 @@ pub fn classify(
         }
         if let Some(record) = mixed.get(&path) {
             let reason = if records.contains(&record.id) {
-                attribution_error(f.source_attribution.as_ref(), record, f.code_location.line)?
+                attribution_error(
+                    f.source_attribution.as_ref(),
+                    record,
+                    f.code_location.line,
+                    signal,
+                )?
             } else {
                 Some("mixed source record was not supplied to this pass")
             };
@@ -428,9 +445,12 @@ mod tests {
                 &serde_json::to_vec(v).unwrap(),
                 Path::new("."),
                 &paths,
-                &BTreeMap::new(),
+                SourceScope {
+                    mixed: &BTreeMap::new(),
+                    records: &BTreeSet::new(),
+                    signal: &AtomicUsize::new(0),
+                },
                 p,
-                &BTreeSet::new(),
                 &Default::default(),
             )
             .map(|pass| finish(vec![pass], None, expect, &[], &Value::Null))
