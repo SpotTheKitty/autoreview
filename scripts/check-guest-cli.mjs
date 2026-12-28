@@ -71,16 +71,19 @@ try {
   git("config","diff.algorithm","histogram");
   git("worktree","add","-q","--detach",join(repo,"child"),"HEAD");
   writeFileSync(join(repo,"child","independent.txt"),"child-only content\n");
-  for (const route of ["fallback","pr-base"]) {
+  for (const [route, timeoutArgument, expectedSeconds] of [
+    ["fallback", "2.5", 2.5], ["pr-base", "2.5", 2.5],
+    ["sub-nanosecond", "1e-12", 1e-12], ["large-timeout", "1e20", 1e20],
+  ]) {
     if (route === "pr-base") {
       writeFileSync(join(bin,"gh"),"#!/bin/sh\nprintf '%s\\n' release\n"); chmodSync(join(bin,"gh"),0o755);
       git("update-ref","refs/remotes/origin/main","HEAD");
     }
-    const outcome = await exercise(route, ["--engine-timeout-seconds","2.5"], async (request,reply) => {
+    const outcome = await exercise(route, ["--engine-timeout-seconds", timeoutArgument], async (request,reply) => {
       assert.ok(request.prompt.startsWith(`branch merge-base ${base}..HEAD ${head}.`), "guest review must bind the selected branch range");
       assert.match(request.prompt,/export default 2/);
       assert.ok(!request.prompt.includes("child-only content"));
-      assert.equal(request.engine_timeout_seconds,2.5);
+      assert.equal(request.engine_timeout_seconds, expectedSeconds);
       const submitted = await reply("fixture/selected","selected");
       assert.equal(submitted.code,0,submitted.stderr);
     });
