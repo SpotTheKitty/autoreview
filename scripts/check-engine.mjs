@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
-  "large-prompt": {type: "boolean"},
+  "large-prompt": {type: "boolean"}, "proxy-fixture": {type:"boolean"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
   "claude-tools": {type:"string"},
 }});
@@ -21,6 +21,8 @@ const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
 const engine = positionals[2];
 assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
 const fixture = values["fixture-provider"] === true;
+const viaProxy = values["proxy-fixture"] === true;
+assert.ok(!viaProxy || (fixture && ["claude","pi"].includes(engine)));
 assert.ok(!fixture || ["codex","claude","pi","openclaw"].includes(engine));
 assert.ok(!values["large-prompt"] || (fixture && engine === "pi"));
 const largeInstruction = values["large-prompt"] ? "Review the threshold. ".repeat(200_000) : "";
@@ -88,7 +90,7 @@ function anthropicResponse(res, body) {
   res.end();
 }
 
-let server;
+let server, proxy;
 let requests = 0;
 let delivered = false;
 let fixtureError;
@@ -116,6 +118,7 @@ async function configureFixture() {
       }
       requests++;
       const input = JSON.stringify(body.messages ?? body.input);
+      if (viaProxy) assert.ok(!input.includes("fixture-proxy-token"), "proxy credentials reached the review prompt");
       delivered ||= input.includes(changedLine);
       if (largeInstruction) assert.ok(input.includes(largeInstruction), "provider lost part of the large prompt file");
       if (pathname === "/v1/responses") {
@@ -163,6 +166,23 @@ async function configureFixture() {
   const home = join(root, "home");
   mkdirSync(home, {mode:0o700});
   Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
+  if (viaProxy) {
+    // Require an absolute-form request at the proxy for each review. A client
+    // connecting directly to the loopback origin cannot pass this comparison.
+    server.removeListener("request",handle);
+    server.on("request",(_req,res) => res.writeHead(403).end());
+    const credential = "Basic " + Buffer.from("fixture-user:fixture-proxy-token").toString("base64");
+    proxy = createServer((req,res) => {
+      if (!req.url.startsWith(url + "/") || req.headers["proxy-authorization"] !== credential) {
+        res.writeHead(403).end();
+        return;
+      }
+      handle(req,res);
+    });
+    await new Promise((yes,no) => { proxy.once("error",no); proxy.listen(0,"127.0.0.1",yes); });
+    const address = "http://fixture-user:fixture-proxy-token@127.0.0.1:" + proxy.address().port;
+    Object.assign(env,{HTTP_PROXY:address,HTTPS_PROXY:address,NO_PROXY:"unused.invalid",no_proxy:"unused.invalid"});
+  }
   const model = {id:"reviewer", name:"Fixture reviewer", contextWindow:largeInstruction ? 2_000_000 : 64000, maxTokens:4096, input:["text"], reasoning:false};
   const provider = {baseUrl:url + "/v1", api:"openai-completions", apiKey:"fixture", models:[model]};
   if (engine === "codex") {
@@ -453,17 +473,23 @@ try {
       }
       if (values.stream && engine === "claude") assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
       assert.ok(requests > start && delivered, "native review failed to deliver the changed line");
+      if (viaProxy) {
+        for (const text of [diagnostic,detail,...[humanPath,reportPath,statusPath].map(p => readFileSync(p,"utf8"))]) {
+          assert.ok(!text.includes("fixture-proxy-token"), "operator output exposed the proxy credential");
+        }
+      }
       if (largeInstruction) assert.equal(requests-start,1,"native helper must complete the large review in one pass");
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
-        streamed:!!values.stream,requests:requests-start,location:"discount.js:3"}));
+        streamed:!!values.stream,authenticated_proxy:viaProxy,requests:requests-start,location:"discount.js:3"}));
     }
     console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
       native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));
   }
 } finally {
+  if (proxy) {proxy.closeAllConnections(); await new Promise(yes => proxy.close(yes));}
   if (server) {server.closeAllConnections(); await new Promise(yes => server.close(yes));}
   rmSync(root,{recursive:true,force:true});
 }

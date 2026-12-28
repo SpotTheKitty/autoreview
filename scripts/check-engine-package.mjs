@@ -91,9 +91,9 @@ try {
   if (!installOnly) {
     const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
     if (amp) execFileSync(process.execPath,[resolve("scripts/check-amp-contract.mjs"),native,binary,helper],{stdio:"inherit"});
-    else execFileSync(process.execPath,pi ? [...args,"--large-prompt"] : args,{stdio:"inherit"});
+    else execFileSync(process.execPath,[...args,pi ? "--large-prompt" : "--proxy-fixture"],{stdio:"inherit"});
     if (pi || engine==="claude") {
-      execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
+      execFileSync(process.execPath,pi ? [...args,"--stream","--proxy-fixture"] : [...args,"--stream"],{stdio:"inherit"});
     }
     if (engine==="claude") {
       execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});

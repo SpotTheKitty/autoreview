@@ -12,7 +12,8 @@ try {
   mkdirSync(repo);
   const env = {PATH:process.env.PATH, HOME:root, GIT_CONFIG_NOSYSTEM:"1", GIT_CONFIG_GLOBAL:"/dev/null",
     FIXTURE_CONFIG:config, FIXTURE_INCLUDE:included, FIXTURE_RECEIVED:received,
-    GOOGLE_APPLICATION_CREDENTIALS:"repo-relative-provider-settings.json"};
+    GOOGLE_APPLICATION_CREDENTIALS:"repo-relative-provider-settings.json",NODE_USE_ENV_PROXY:"1",
+    HTTPS_PROXY:"http://user:fixture-proxy-token@127.0.0.1:3128"};
   const git = (...args) => execFileSync("git",["-c","user.email=fixture@example.invalid","-c","user.name=Fixture",
     "-c","commit.gpgSign=false",...args],{cwd:repo,env,stdio:"pipe"});
   git("init","--quiet","--template=");
@@ -38,9 +39,12 @@ else {
   assert.equal(arg("--config"),process.env.FIXTURE_CONFIG);
   assert.deepEqual(JSON.parse(arg("--config-override")).tools.deny,["*"]);
   assert.equal(arg("--cwd"),process.cwd());
+  assert.equal(process.env.NODE_USE_ENV_PROXY,"1");
+  assert.ok(process.env.HTTPS_PROXY === "http://user:fixture-proxy-token@127.0.0.1:3128");
   assert.ok(!a.some(v=>v.includes("const greeting")));
   const prompt=fs.readFileSync(0,"utf8");
   assert.ok(prompt.includes("const greeting"));
+  assert.ok(!prompt.includes("fixture-proxy-token"));
   fs.writeFileSync(process.env.FIXTURE_RECEIVED,"yes");
   if (scenario==="timeout") { assert.equal(arg("--timeout"),"2"); await new Promise(r=>setTimeout(r,4000)); }
   else assert.ok(!a.includes("--timeout"));

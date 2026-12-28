@@ -47,7 +47,7 @@ impl Runner<'_> {
         let key = env::var_os("AMP_API_KEY")
             .filter(|v| !v.to_string_lossy().trim().is_empty())
             .ok_or_else(|| Failure::new("authentication"))?;
-        let mut cmd = self.command();
+        let mut cmd = self.network_command();
         cmd.current_dir(root.join("empty"))
             .env("AMP_API_KEY", key)
             .env("NO_COLOR", "1")

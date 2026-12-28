@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Codex reviews preserve the operator’s proxy environment and explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
+* All five reviewers receive the operator’s proxy settings. Codex also preserves explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
 
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 

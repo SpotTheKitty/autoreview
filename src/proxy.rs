@@ -32,7 +32,7 @@ pub fn environment() -> io::Result<Vec<(&'static str, OsString)>> {
 
 fn valid_url(value: &str) -> bool {
     // URL parsers normalize whitespace, dot segments and empty ports. Check
-    // the operator's original spelling before passing it unchanged to Codex.
+    // the operator's original spelling before passing it unchanged to a reviewer.
     let (scheme, rest) = value.split_once("://").unwrap_or(("http", value));
     if !matches!(
         scheme.to_ascii_lowercase().as_str(),

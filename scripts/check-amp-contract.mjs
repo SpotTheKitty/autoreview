@@ -18,6 +18,8 @@ async function fixture(args, control) {
   const { appendFileSync } = await import("node:fs");
   const path = args[args.indexOf("--settings-file")+1], root = dirname(path);
   assert.equal(process.env.AMP_API_KEY,"fixture");
+  assert.ok(process.env.HTTPS_PROXY === "http://user:fixture-proxy-token@127.0.0.1:3128");
+  assert.equal(process.env.NO_PROXY,"fixture.invalid");
   assert.equal(process.env.PLUGINS,"all");
   assert.equal(realpathSync(process.cwd()), realpathSync(join(root,"empty")));
   assert.deepEqual(JSON.parse(readFileSync(path))["amp.mcpPermissions"],[
@@ -51,6 +53,7 @@ async function fixture(args, control) {
     createAgent(definition){ assert.deepEqual(definition.tools,["autoreview_generate"]); return {definition}; },
     registerAgentMode(mode){assert.equal(mode.key,"autoreview");},
     ai:{async generate(g) {
+      assert.ok(!g.prompt.includes("fixture-proxy-token"));
       assert.match(g.prompt,/return total > 100/); assert.equal(g.model,"openai/fixture"); assert.equal(g.reasoningEffort,"high");
       assert.ok(g.schema.fields.findings); assert.equal(++generations,1);
       if (scenario === "generation-error") throw new Error("fixture generation failed");
@@ -85,7 +88,8 @@ async function qualify(native, vendor, oracle) {
     const amp=join(bin,"amp.mjs");
     writeFileSync(amp,"#!"+process.execPath+"\nprocess.argv.splice(2,0,'--fixture',"+JSON.stringify(control)+"); await import("+JSON.stringify(import.meta.url)+");\n");
     chmodSync(amp,0o755);
-    const env={HOME:root,PATH:bin,TMPDIR:root,LANG:"C",AMP_API_KEY:"fixture"};
+    const env={HOME:root,PATH:bin,TMPDIR:root,LANG:"C",AMP_API_KEY:"fixture",
+      HTTPS_PROXY:"http://user:fixture-proxy-token@127.0.0.1:3128",NO_PROXY:"fixture.invalid"};
     const git=(...args)=>execFileSync(join(bin,"git"),["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false",...args],{cwd:repo,env});
     git("init","-q"); writeFileSync(join(repo,"discount.js"),"function discount(total) { return total > 100; }\n");
     git("add",".");git("commit","-qm","seeded threshold change");

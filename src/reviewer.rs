@@ -181,7 +181,7 @@ pub struct Runner<'a> {
     images: &'a crate::images::Images,
     profile: Option<PathBuf>,
     codex_features: codex_login::ReviewFeatures,
-    codex_proxy_env: Vec<(&'static str, std::ffi::OsString)>,
+    proxy_env: Vec<(&'static str, std::ffi::OsString)>,
     codex_login: Option<codex_login::Login>,
     codex_provider: Option<crate::codex_provider::Route>,
     pending_codex_provider: Option<crate::codex_provider::Route>,
@@ -317,11 +317,7 @@ impl<'a> Runner<'a> {
         let mut codex_provider = None;
         let mut codex_login = None;
         let mut codex_features = codex_login::ReviewFeatures::default();
-        let codex_proxy_env = if settings.engine == Engine::Codex {
-            crate::proxy::environment()?
-        } else {
-            Vec::new()
-        };
+        let proxy_env = crate::proxy::environment()?;
         let mut pending_codex_provider = None;
         if let Some(source) = profile
             .as_deref()
@@ -417,7 +413,7 @@ impl<'a> Runner<'a> {
             first_stage: None,
             profile,
             codex_features,
-            codex_proxy_env,
+            proxy_env,
             codex_login,
             codex_provider,
             pending_codex_provider,
@@ -523,16 +519,14 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn codex_network_command(&self) -> Command {
+    fn network_command(&self) -> Command {
         let mut cmd = self.command();
-        // The login probe and review share the frozen operator transport. Capability
-        // probes keep an empty profile and do not receive proxy credentials.
-        self.codex_features.configure_transport(&mut cmd);
-        cmd.envs(
-            self.codex_proxy_env
-                .iter()
-                .map(|(key, value)| (*key, value)),
-        );
+        // Credentialed review and login share the operator's transport. OpenClaw
+        // also uses its own configuration environment for interpolation during setup.
+        if self.settings.engine == Engine::Codex {
+            self.codex_features.configure_transport(&mut cmd);
+        }
+        cmd.envs(self.proxy_env.iter().map(|(key, value)| (*key, value)));
         cmd
     }
 
@@ -571,7 +565,7 @@ impl<'a> Runner<'a> {
         if self.pending_codex_provider.is_none() {
             return Ok(());
         }
-        let mut cmd = self.codex_network_command();
+        let mut cmd = self.network_command();
         self.isolation(&mut cmd, false);
         if let Some(login) = &self.codex_login {
             login.configure_status(&mut cmd);
@@ -782,7 +776,7 @@ impl<'a> Runner<'a> {
         signal: &AtomicUsize,
         models: &mut Vec<String>,
     ) -> Result<Vec<u8>, Failure> {
-        let mut cmd = self.command();
+        let mut cmd = self.network_command();
         let settings = self.settings;
         let creds: &[&str] = match settings.engine {
             Engine::Pi => {
@@ -975,7 +969,7 @@ impl<'a> Runner<'a> {
             .write_all(prompt.as_bytes())
             .and_then(|_| stdin.rewind())
             .map_err(|_| Failure::new("runtime_error"))?;
-        let mut cmd = self.codex_network_command();
+        let mut cmd = self.network_command();
         if let Some(key) = key {
             cmd.env("CODEX_API_KEY", key);
         }
