@@ -141,6 +141,22 @@ fn policy(config: &toml::Table) -> io::Result<Policy> {
     })
 }
 
+pub(crate) fn shell_disabled(config: &toml::Table) -> io::Result<bool> {
+    let Some(features) = config.get("features") else {
+        return Ok(false);
+    };
+    let features = features
+        .as_table()
+        .ok_or_else(|| io::Error::other("invalid Codex features table"))?;
+    match features.get("shell_tool") {
+        None => Ok(false),
+        Some(value) => value
+            .as_bool()
+            .map(|enabled| !enabled)
+            .ok_or_else(|| io::Error::other("invalid Codex shell tool setting")),
+    }
+}
+
 pub(crate) fn constraints(config: &toml::Table) -> io::Result<Vec<String>> {
     let mut result = Vec::new();
     if let Some(value) = config.get("forced_login_method") {
@@ -270,7 +286,7 @@ impl Login {
         }
     }
 
-    pub fn verify(&self, repo: &Repository) -> io::Result<()> {
+    pub fn verified_config(&self, repo: &Repository) -> io::Result<toml::Table> {
         #[cfg(target_os = "linux")]
         if matches!(self.policy.store, "keyring" | "auto")
             && keyring_environment(repo) != self.keyring_env
@@ -290,13 +306,14 @@ impl Login {
         }
         // A refresh intentionally changes auth.json, including its inode.
         // The operator's login constraints still bind each admitted attempt.
-        if policy(&read_config(repo, &self.source)?)? != self.policy {
+        let config = read_config(repo, &self.source)?;
+        if policy(&config)? != self.policy {
             return Err(io::Error::other("Codex login policy changed during review"));
         }
         let original = self.source.join("auth.json");
         repo.require_external(&original)?;
         if self.policy.store != "file" {
-            return Ok(());
+            return Ok(config);
         }
         let valid = match fs::symlink_metadata(original) {
             Ok(meta) => self.linked && meta.file_type().is_file(),
@@ -314,7 +331,7 @@ impl Login {
                 ));
             }
         }
-        Ok(())
+        Ok(config)
     }
 }
 
@@ -349,7 +366,7 @@ mod tests {
         let first = tempfile::tempdir_in(&base).unwrap();
         let a = stage(first.path()).unwrap();
         assert!(!lock.exists());
-        a.verify(&repo).unwrap();
+        a.verified_config(&repo).unwrap();
         let mut open = fs::OpenOptions::new();
         open.read(true).write(true);
         let writer = open
@@ -373,24 +390,24 @@ mod tests {
         drop(writer);
         drop(first);
         drop(second);
-        a.verify(&repo).unwrap();
-        b.verify(&repo).unwrap();
+        a.verified_config(&repo).unwrap();
+        b.verified_config(&repo).unwrap();
         assert!(lock.is_file());
         fs::rename(&lock, source.join("original.lock")).unwrap();
         fs::write(&lock, "").unwrap();
-        assert!(b.verify(&repo).is_err());
+        assert!(b.verified_config(&repo).is_err());
         fs::remove_file(&lock).unwrap();
         fs::create_dir(&lock).unwrap();
         let refused = tempfile::tempdir_in(&base).unwrap();
         assert!(stage(refused.path()).is_err());
-        assert!(a.verify(&repo).is_err());
+        assert!(a.verified_config(&repo).is_err());
         fs::remove_dir(&lock).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(source.join("original.lock"), &lock).unwrap();
         #[cfg(windows)]
         std::os::windows::fs::symlink_file(source.join("original.lock"), &lock).unwrap();
         assert!(stage(refused.path()).is_err());
-        assert!(a.verify(&repo).is_err());
+        assert!(a.verified_config(&repo).is_err());
         fs::remove_file(&lock).unwrap();
         fs::create_dir(refused.path().join("auth.lock")).unwrap();
         assert!(stage(refused.path()).is_err());
@@ -413,11 +430,11 @@ mod tests {
         .unwrap();
         let config = read_config(&repo, &source).unwrap();
         let login = Login::stage(&repo, &source, &base.join("private"), &config).unwrap();
-        login.verify(&repo).unwrap();
+        login.verified_config(&repo).unwrap();
         fs::rename(&source, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &source).unwrap();
         assert_eq!(
-            login.verify(&repo).unwrap_err().to_string(),
+            login.verified_config(&repo).unwrap_err().to_string(),
             "Codex credential namespace changed during review"
         );
     }

@@ -254,7 +254,7 @@ fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
     fs::write(env!("TEST_DIAG"), "exec").unwrap();
-    if behavior == "login-file" || behavior == "login-subscription" || behavior.ends_with("-saved") {
+    if behavior.starts_with("login-file") || behavior == "login-subscription" || behavior.ends_with("-saved") {
         assert!(env::var_os("CODEX_API_KEY").is_none());
     } else { assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture"); }
     if let Some(case) = behavior.strip_prefix("login-namespace-") {

@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
+import { assertShellToolsDisabled } from "./fixtures/qualification.mjs";
 
 const args = process.argv.slice(2);
 assert.ok(
@@ -159,6 +160,7 @@ async function startProvider() {
         const data = Buffer.concat(chunks);
         const body = JSON.parse(req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(data, {maxOutputLength: 4_000_000}) : data);
         assert.ok(!JSON.stringify(body).includes(privateInstruction), "provider received personal instructions");
+        assertShellToolsDisabled(body);
         assert.equal(body.stream, true);
         assert.equal(body.model, "gpt-6.1-sol");
         const source = JSON.stringify(body.input);
@@ -185,6 +187,9 @@ async function startProvider() {
           res.writeHead(400, {"Content-Type": "application/json"})
             .end(JSON.stringify({error: {type: "invalid_request_error", message}}));
           return;
+        }
+        if (behavior === "shell-setting-changed") {
+          writeFileSync(config, "model_provider='discarded'\n");
         }
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         const event = (data) =>
@@ -237,6 +242,7 @@ function routeConfig(url) {
   return (
     [
       'model_provider = "fixture_route"',
+      "features.shell_tool = false",
       "[model_providers.fixture_route]",
       'name = "Fixture"',
       "base_url = " + JSON.stringify(url),
@@ -258,6 +264,7 @@ function hostnameConfig(url, ambiguous = false) {
   return (
     [
       'model_provider = "unselected"',
+      "features.shell_tool = false",
       "[model_providers.hostname_target]",
       'name = "Inactive HTTPS route"',
       "base_url = " + JSON.stringify(url),
@@ -473,6 +480,11 @@ try {
       assert.equal(switched.status.usage.tokens.output_tokens, 43);
     }
     const prior = readFileSync(report);
+    const changed = await scenario("shell-setting-changed", [], routeConfig(url));
+    assert.deepEqual(changed.launches, ["login-status", "subscription", "exec"]);
+    assert.equal(changed.result.code, 1);
+    assert.equal(changed.status.reason, "configuration_changed");
+    assert.deepEqual(readFileSync(report), prior);
     writeFileSync(join(repo, "batch-notes.txt"), Array.from({length:1000}, (_,i) => `fixture row ${i} ${"x".repeat(48)}\n`).join(""));
     for (const [name, selectors, config, expected] of [
       ["unrelated", [], routeConfig(url), ["login-status", "subscription"]],

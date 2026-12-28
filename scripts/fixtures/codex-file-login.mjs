@@ -4,6 +4,7 @@ import { createHmac } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { assertShellToolsDisabled } from "./qualification.mjs";
 
 // All identities and endpoints belong to this loopback fixture. The installed
 // CLI still owns policy lookup, refresh locking and credential replacement.
@@ -107,6 +108,26 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     let result = await review("login-file");
     assert.equal(result.code, 0, result.diagnostic);
     assert.equal(requests() - beforeFile, process.platform === "win32" ? 1 : 2);
+    const fileConfig = readFileSync(config, "utf8");
+    const checkGuides = state.checkInstructions;
+    let changeRestriction = false, restrictedRequests = 0;
+    state.checkInstructions = request => {
+      checkGuides(request);
+      assertShellToolsDisabled(request);
+      restrictedRequests++;
+      if (changeRestriction) writeFileSync(config, fileConfig);
+    };
+    writeFileSync(config, fileConfig + "features.shell_tool = false\n");
+    result = await review("login-file-restricted");
+    assert.equal(result.code, 0, result.diagnostic);
+    const restrictedReport = readFileSync(jsonPath);
+    changeRestriction = true;
+    result = await review("login-file-restricted");
+    assert.equal(result.code, 1, result.diagnostic);
+    assert.equal(result.status.reason, "configuration_changed");
+    assert.deepEqual(readFileSync(jsonPath), restrictedReport);
+    assert.equal(restrictedRequests, 2);
+    state.checkInstructions = checkGuides;
     env.CODEX_API_KEY = "fixture";
     result = await review("login-both");
     assert.equal(result.code, 0, result.diagnostic);
@@ -238,6 +259,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     console.log(
       JSON.stringify({
         codex_file_login: true,
+        restricted_shell_requests: restrictedRequests,
         isolated_file_login_requests: observed,
         managed_policy_denial: true,
         shared_file_login_lock: true,

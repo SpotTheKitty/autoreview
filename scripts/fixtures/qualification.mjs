@@ -3,6 +3,22 @@ import { existsSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 
+export function assertShellToolsDisabled(request) {
+  // Responses Lite advertises namespaces in the input's additional_tools item.
+  const tools = [...(request.tools ?? []), ...request.input.filter(item => item.type === "additional_tools").flatMap(item => item.tools)];
+  assert.ok(tools.length > 0, "missing Responses tool inventory");
+  for (const tool of tools.flatMap(tool => [tool, ...(tool.tools ?? [])])) {
+    assert.ok(!["exec_command", "write_stdin", "shell_command", "shell", "local_shell"].includes(tool.name ?? tool.type),
+      "operator-disabled shell appeared in the Responses tool inventory");
+    if (tool.name === "exec") {
+      // Code Mode can mention a shell in a generic example even when its
+      // callable signature is absent. Check the actual generated declarations.
+      assert.doesNotMatch(tool.description, /declare const tools:\s*\{\s*(?:exec_command|write_stdin|shell_command|shell|local_shell)\s*\(/u,
+        "operator-disabled shell appeared in the Responses tool inventory");
+    }
+  }
+}
+
 export function selectedCodexSkill(content, body, skillFile) {
   const selected = content
     .flatMap((text) => [...text.matchAll(/<skill>([\s\S]*?)<\/skill>/g)])

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Honor the disabled Codex shell tool in the operator profile selected at startup, including named providers and fallback attempts. Changing that profile's effective shell setting invalidates the review before publication.
+
 * Keep reviewer timeouts and interruption responsive while rendering large streamed messages. Output still masks credentials and escapes terminal controls before display.
 
 * Review prompts identify Auto Review as the owner of Git scope verification, so reviewers can assess captured evidence from an isolated workspace.

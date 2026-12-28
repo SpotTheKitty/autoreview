@@ -180,6 +180,7 @@ pub struct Runner<'a> {
     settings: &'a Settings,
     images: &'a crate::images::Images,
     profile: Option<PathBuf>,
+    codex_shell_disabled: bool,
     codex_login: Option<codex_login::Login>,
     codex_provider: Option<crate::codex_provider::Route>,
     pending_codex_provider: Option<crate::codex_provider::Route>,
@@ -314,6 +315,7 @@ impl<'a> Runner<'a> {
         let named = crate::codex_provider::selector(&settings.codex_config)?;
         let mut codex_provider = None;
         let mut codex_login = None;
+        let mut codex_shell_disabled = false;
         let mut pending_codex_provider = None;
         if let Some(source) = profile
             .as_deref()
@@ -323,6 +325,7 @@ impl<'a> Runner<'a> {
                 crate::codex_hostname::trusted_config(repo, source)?;
             }
             let config = codex_login::read_config(repo, source)?;
+            codex_shell_disabled = codex_login::shell_disabled(&config)?;
             let id = match &settings.codex_route {
                 Some(host) => Some(crate::codex_hostname::provider(&config, host)?),
                 None => named,
@@ -407,6 +410,7 @@ impl<'a> Runner<'a> {
             images,
             first_stage: None,
             profile,
+            codex_shell_disabled,
             codex_login,
             codex_provider,
             pending_codex_provider,
@@ -513,8 +517,20 @@ impl<'a> Runner<'a> {
     }
 
     pub fn verify_config(&self, repo: &Repository) -> io::Result<()> {
-        if let Some(login) = &self.codex_login {
-            login.verify(repo)?;
+        if let Some(source) = self
+            .profile
+            .as_deref()
+            .filter(|_| self.settings.engine == Engine::Codex)
+        {
+            let config = match &self.codex_login {
+                Some(login) => login.verified_config(repo)?,
+                None => codex_login::read_config(repo, source)?,
+            };
+            if codex_login::shell_disabled(&config)? != self.codex_shell_disabled {
+                return Err(io::Error::other(
+                    "Codex shell tool setting changed during review",
+                ));
+            }
         }
         if let Some(context) = &self.openclaw {
             context.verify(repo)?;
@@ -963,6 +979,11 @@ impl<'a> Runner<'a> {
         // Exec inherits root config overrides, but the interactive CLI owns
         // --ask-for-approval. Refuse escalation in the actual review thread.
         cmd.args(["-c", r#"approval_policy="never""#]);
+        // The private home omits personal instructions. An operator's shell
+        // restriction still applies to every login, provider and fallback route.
+        if self.codex_shell_disabled {
+            cmd.args(["-c", "features.shell_tool=false"]);
+        }
         if let Some(login) = &self.codex_login {
             login.configure_exec(&mut cmd);
         } else {

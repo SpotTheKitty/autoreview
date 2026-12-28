@@ -143,7 +143,7 @@ fn main() {
         record("subscription");
         fs::write(
             home.join(".codex/config.toml"),
-            "model_provider='discarded'\n",
+            "model_provider='discarded'\nfeatures.shell_tool=false\n",
         )
         .unwrap();
         // The genuine CLI owns the actual HTTP failure. Add a billable sample
@@ -187,7 +187,7 @@ fn main() {
         // frozen projection should determine where this turn sends its source.
         fs::write(
             home.join(".codex/config.toml"),
-            "model_provider = \"discarded\"\n",
+            "model_provider = \"discarded\"\nfeatures.shell_tool=false\n",
         )
         .unwrap();
         record("exec");

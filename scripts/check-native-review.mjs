@@ -112,7 +112,7 @@ const server=createServer(async(req,res)=>{
       res.writeHead(401,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
       return;
     }
-    const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
+    const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase.startsWith("login-file") ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     assert.equal(req.headers.authorization,"Bearer "+bearer);
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
     const input=JSON.stringify(request.input);
@@ -323,7 +323,7 @@ try {
     const [exe,...prefix]=entry;
     // The pinned gpt-5.5 catalog entry uses Responses and advertises hosted
     // search. Responses Lite models omit hosted tools even with search enabled.
-    const model = smoke ? "gpt-5.5" : "gpt-6.1-sol";
+    const model = smoke || kind==="login-file-restricted" ? "gpt-5.5" : "gpt-6.1-sol";
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model",model]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd,env:{...env,...overrides},detached:terminalGroup,stdio:["ignore","pipe","pipe"]});
