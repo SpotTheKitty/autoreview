@@ -1,13 +1,92 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { inspectKeyringHomes, withHostedKeychain, withKeychainDomain } from "./macos-keychain.mjs";
+import { compareProducerHomes, inspectKeyringHomes, withHostedKeychain, withKeychainDomain } from "./macos-keychain.mjs";
 import { finishFixture } from "./qualification.mjs";
 
 const home = join("/fixture", "home");
 const fixture = join(home, "fixture.keychain-db");
 const originalSearch = ["/fixture/existing-b.keychain-db", "/fixture/existing-a.keychain-db"];
 const priorDefault = "/fixture/prior-default.keychain-db";
+test("both producer store controls change only process HOME and keep the shell private", async () => {
+  const reviewerHome = join("/fixture", "reviewer");
+  const env = { HOME: home, CODEX_HOME: join(home, ".codex"), USERPROFILE: home };
+  const results = [];
+  let previousArgs;
+  await compareProducerHomes({
+    env, reviewerHome, origin: "http://127.0.0.1:1234", publish: receipt => results.push(receipt),
+    run: async (args, actual, reply) => {
+      const role = results.length % 3;
+      const selectedHome = role === 1 ? home : reviewerHome;
+      const store = results.length < 3 ? "keyring" : "auto";
+      if (role === 0) previousArgs = args;
+      else assert.deepEqual(args, previousArgs);
+      assert.deepEqual(actual, { ...env, HOME: selectedHome, USERPROFILE: selectedHome });
+      assert.ok(args.includes(`cli_auth_credentials_store="${store}"`));
+      assert.ok(args.includes('openai_base_url="http://127.0.0.1:1234/v1"'));
+      for (const name of ["HOME", "USERPROFILE"]) {
+        assert.ok(args.includes(`shell_environment_policy.set.${name}=${JSON.stringify(reviewerHome)}`));
+      }
+      if (role !== 1) {
+        assert.equal(reply(undefined, []), null);
+        return 1;
+      }
+      const auth = "Bearer fixture-os-keyring";
+      const item = reply(auth, []);
+      assert.equal(item.name, "exec_command");
+      assert.equal(JSON.parse(item.arguments).cmd, 'printf "%s\\n" "$HOME" "$USERPROFILE"');
+      const output = "Process exited with code 0\nOutput:\n" + reviewerHome + "\n" + reviewerHome + "\n";
+      assert.equal(reply(auth, [{ type: "function_call_output", call_id: item.call_id, output }]).type, "message");
+      return 0;
+    },
+  });
+  for (const [i, receipt] of results.entries()) {
+    const operator = i % 3 === 1;
+    assert.deepEqual(receipt, {
+      store: i < 3 ? "keyring" : "auto", phase: ["private-first", "operator", "private-last"][i % 3],
+      absent: operator ? 0 : 1, matched: operator ? 2 : 0, unexpected: 0, private_tool_home: operator,
+      exit: operator ? "success" : "failure",
+    });
+  }
+  assert.equal(results.length, 6);
+});
+
+test("an unrecognized bearer fails with a classification only", async () => {
+  const records = [];
+  await assert.rejects(compareProducerHomes({
+    env: { HOME: home, CODEX_HOME: join(home, ".codex") }, reviewerHome: "/fixture/private",
+    origin: "http://127.0.0.1:1234", publish: receipt => records.push(receipt),
+    run: async (_args, _env, reply) => {
+      assert.equal(reply("different-synthetic-identity", []), null);
+      return 1;
+    },
+  }), /unexpected producer identity/);
+  assert.deepEqual(records, [{
+    store: "keyring", phase: "private-first", absent: 0, matched: 0, unexpected: 1, private_tool_home: false, exit: "failure",
+  }]);
+});
+
+test("a producer-side success with the wrong shell HOME still checks both stores", async () => {
+  const records = [];
+  await assert.rejects(compareProducerHomes({
+    env: { HOME: home, CODEX_HOME: join(home, ".codex") }, reviewerHome: "/fixture/private",
+    origin: "http://127.0.0.1:1234", publish: receipt => records.push(receipt),
+    run: async (_args, env, reply) => {
+      if (env.HOME !== home) {
+        reply(undefined, []);
+        return 1;
+      }
+      const auth = "Bearer fixture-os-keyring";
+      const call = reply(auth, []);
+      reply(auth, [{ type: "function_call_output", call_id: call.call_id,
+        output: "Process exited with code 0\nOutput:\n" + home + "\n" + home + "\n" }]);
+      return 0;
+    },
+  }), /unqualified producer control: keyring\/operator, auto\/operator/);
+  assert.equal(records.length, 6);
+  assert.ok(records.every(receipt => !receipt.private_tool_home));
+});
+
 test("keyring comparisons change only HOME and USERPROFILE and emit classifications", () => {
   const reviewer = join("/fixture", "reviewer-home");
   const env = { HOME: home, USERPROFILE: home, CODEX_HOME: join(home, ".codex") };

@@ -1,4 +1,4 @@
-import { withHostedKeychain } from "./fixtures/macos-keychain.mjs";
+import { compareProducerHomes, withHostedKeychain } from "./fixtures/macos-keychain.mjs";
 import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
@@ -85,8 +85,20 @@ const replayObservations=[];
 let archive;
 let changeUnborn;
 let stageRoot, descendant, streamTurnSeen = false;
+function sendItem(res, msg) {
+  const response={id:"resp_review",status:"completed"};
+  res.writeHead(200,{"Content-Type":"text/event-stream"});
+  for(const event of [{type:"response.created",response},{type:"response.output_item.done",item:msg},
+    {type:"response.completed",response:{...response,output:[msg],usage:{input_tokens:10,output_tokens:20,total_tokens:30}}}]){
+    res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
+  }
+  res.end();
+}
 const server=createServer(async(req,res)=>{
   try {
+    if (loginState.producerReply && (req.method !== "POST" || req.url !== "/v1/responses")) {
+      res.writeHead(404).end(); return;
+    }
     if (req.method==="GET" && req.url==="/descendant") {
       assert.equal(descendant,undefined,"unexpected second fixture descendant");
       const started=performance.now();
@@ -99,7 +111,7 @@ const server=createServer(async(req,res)=>{
       assert.equal(readFileSync(join(root,"vendor.log"),"utf8"),"exec","preflight used the saved identity");
       if(await loginEndpoints(req,res,loginState)) return;
     }
-    const loginCase=readFileSync(behavior,"utf8");
+    const loginCase=loginState.producerReply ? "macos-producer" : readFileSync(behavior,"utf8");
     const proxyCase = loginCase.startsWith("login-file-proxy-");
     const usesEnvProxy = proxyCase && (process.platform === "linux" || loginCase === "login-file-proxy-disabled");
     const responseTarget = usesEnvProxy ? "http://responses-proxy.invalid/v1/responses" : "/v1/responses";
@@ -114,6 +126,12 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
     const bytes=Buffer.concat(chunks);
     const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
+    if (loginState.producerReply) {
+      const item = loginState.producerReply(req.headers.authorization, request.input);
+      if (item) sendItem(res, item);
+      else res.writeHead(401, {"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
+      return;
+    }
     const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase.startsWith("login-file") ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     const bearerMatches=req.headers.authorization==="Bearer "+bearer;
     loginState.checkInstructions?.(request,bearerMatches);
@@ -278,13 +296,7 @@ const server=createServer(async(req,res)=>{
       type: "function_call", id: "fc_home", name: "exec_command", call_id: "private_home",
       arguments: JSON.stringify({cmd: shellCommand, login: false, yield_time_ms: 30000}),
     } : {type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
-    const response={id:"resp_review",status:"completed"};
-    res.writeHead(200,{"Content-Type":"text/event-stream"});
-    for(const event of [{type:"response.created",response},{type:"response.output_item.done",item:msg},
-      {type:"response.completed",response:{...response,output:[msg],usage:{input_tokens:10,output_tokens:20,total_tokens:30}}}]){
-      res.write("event: "+event.type+"\ndata: "+JSON.stringify(event)+"\n\n");
-    }
-    res.end();
+    sendItem(res,msg);
   }catch(e){fixtureError=e;if(!res.writableEnded) res.writeHead(500).end();}
 });
 
@@ -535,11 +547,31 @@ try {
     const setup = { ...env, ...session, CODEX_HOME: external };
     writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
     await withHostedKeychain(home, setup, async inspectHomes => {
-      let loginError;
+      let loginError, producerError;
       try {
         execFileSync(vendor, ["login", "--with-api-key"], {
           cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
         });
+        if (inspectHomes) {
+          const reviewerHome = join(root, "keyring-producer-home");
+          mkdirSync(reviewerHome, { mode: 0o700 });
+          await compareProducerHomes({
+            env: setup, reviewerHome, origin: "http://127.0.0.1:" + server.address().port,
+            run: async (args, env, reply) => {
+              assert.ok(!existsSync(join(external, "auth.json")), "producer control needs an OS-stored identity");
+              loginState.producerReply = reply;
+              try {
+                const child = spawn(vendor, args, { cwd: repo, env, stdio: "ignore", timeout: 30000, killSignal: "SIGKILL" });
+                const [code] = await once(child, "close").catch(() => [null]);
+                assert.ok(!existsSync(join(external, "auth.json")), "producer wrote a file credential");
+                return code;
+              } finally {
+                delete loginState.producerReply;
+              }
+            },
+            publish: receipt => console.log(JSON.stringify({macos_keyring_producer: receipt})),
+          }).catch(error => { producerError = error; });
+        }
         writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
         const marker = "saved-login-qualification-guide";
         writeFileSync(join(repo, "AGENTS.md"), marker + "-checkout", { flag: "wx" });
@@ -582,9 +614,12 @@ try {
           rmSync(override);
         }
         assert.deepEqual([...includedGuides], [], "saved login included personal instructions");
+        if (producerError) throw producerError;
       } catch (error) {
-        loginError=error;
-        throw error;
+        loginError = producerError && error !== producerError
+          ? new AggregateError([error, producerError], "integrated review and producer controls failed", { cause: error })
+          : error;
+        throw loginError;
       } finally {
         await finishFixture(loginError, [
           () => writeFileSync(config, 'cli_auth_credentials_store="keyring"\n'),

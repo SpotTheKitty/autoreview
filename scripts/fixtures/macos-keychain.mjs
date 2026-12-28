@@ -111,6 +111,60 @@ export function inspectKeyringHomes(vendor, store, env, reviewerHome, run) {
   return result;
 }
 
+// Stock Codex can qualify the producer's Keychain selection before an integrated
+// review checks for personal-guide suppression. All three launches use one seed.
+export async function compareProducerHomes({ env, reviewerHome, origin, run, publish }) {
+  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.ok(env.CODEX_HOME === join(env.HOME, ".codex") && env.HOME !== reviewerHome);
+  assert.ok(!env.CODEX_API_KEY && !env.OPENAI_API_KEY);
+  const failed = [];
+  for (const store of ["keyring", "auto"]) {
+    const configs = [
+      `openai_base_url=${JSON.stringify(origin + "/v1")}`,
+      `chatgpt_base_url=${JSON.stringify(origin + "/backend-api/")}`,
+      `cli_auth_credentials_store="${store}"`,
+      'approval_policy="never"', 'web_search="disabled"', "analytics.enabled=false", "features.plugins=false",
+      "features.hooks=false", "features.shell_snapshot=false", "allow_login_shell=false",
+      'shell_environment_policy.inherit="core"', "shell_environment_policy.experimental_use_profile=false",
+      `shell_environment_policy.set.HOME=${JSON.stringify(reviewerHome)}`,
+      `shell_environment_policy.set.USERPROFILE=${JSON.stringify(reviewerHome)}`,
+    ];
+    const args = [...configs.flatMap(value => ["-c", value]), "exec", "--ignore-user-config",
+      "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
+      "--model", "gpt-5.4", "--", "Read the environment requested by the fixture."];
+    for (const phase of ["private-first", "operator", "private-last"]) {
+      const operator = phase === "operator";
+      const home = operator ? env.HOME : reviewerHome;
+      const receipt = { store, phase, absent: 0, matched: 0, unexpected: 0, private_tool_home: false };
+      const reply = (authorization, input) => {
+        if (authorization !== "Bearer fixture-os-keyring") {
+          if (authorization === undefined) receipt.absent++;
+          else receipt.unexpected++;
+          return null;
+        }
+        if (++receipt.matched === 1) {
+          return { type: "function_call", id: "fc_home", name: "exec_command", call_id: "home",
+            arguments: JSON.stringify({ cmd: 'printf "%s\\n" "$HOME" "$USERPROFILE"', login: false, yield_time_ms: 30000 }) };
+        }
+        const output = input.find(item => item.type === "function_call_output" && item.call_id === "home")?.output;
+        const lines = typeof output === "string" ? output.trimEnd().split(/\r?\n/) : [];
+        receipt.private_tool_home = lines.includes("Process exited with code 0") &&
+          lines.at(-2) === reviewerHome && lines.at(-1) === reviewerHome;
+        return { type: "message", role: "assistant", id: "msg_home",
+          content: [{ type: "output_text", text: "done" }] };
+      };
+      const exit = await run(args, { ...env, HOME: home, USERPROFILE: home }, reply);
+      publish({ ...receipt, exit: exit === 0 ? "success" : Number.isInteger(exit) ? "failure" : "interrupted" });
+      assert.ok(receipt.unexpected === 0, "unexpected producer identity");
+      const qualified = operator
+        ? exit === 0 && receipt.matched === 2 && receipt.absent === 0 && receipt.private_tool_home
+        : Number.isInteger(exit) && exit !== 0 && receipt.absent > 0 && receipt.matched === 0;
+      if (!qualified) failed.push(store + "/" + phase);
+    }
+  }
+  assert.ok(failed.length === 0, "unqualified producer control: " + failed.join(", "));
+}
+
 // A GitHub-hosted macOS runner can start without a default login keychain.
 export async function withHostedKeychain(home, env, exercise) {
   if (process.platform !== "darwin") return exercise();
