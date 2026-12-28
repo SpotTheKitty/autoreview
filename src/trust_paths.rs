@@ -34,7 +34,7 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
             Some(user) if user.starts_with('~') => user_home(&user[1..])?.join(parts.as_path()),
             _ => path.to_owned(),
         };
-        let resolved = resolve(&std::path::absolute(path).ok()?, 40)?;
+        let resolved = resolve(&std::path::absolute(path).ok()?, 40, None)?;
         (!resolved.starts_with(repo)).then_some(resolved)
     };
     if key != "SSL_CERT_DIR" {
@@ -43,7 +43,31 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
     // One unsafe list member omits the whole override. Reordering or dropping
     // individual entries would silently change which roots the vendor consults.
     let paths: Vec<_> = env::split_paths(value)
-        .map(|path| external(&path))
+        .map(|path| {
+            let dir = external(&path)?;
+            match dir.read_dir() {
+                Ok(entries) => {
+                    // TLS libraries open individual entries and follow links in
+                    // a CA directory. The reviewed tree must not control a hop.
+                    for entry in entries {
+                        let entry = entry.ok()?;
+                        if entry.file_type().ok()?.is_symlink() {
+                            resolve(&entry.path(), 40, Some(repo))?;
+                        }
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    ()
+                }
+                Err(_) => return None,
+            }
+            Some(dir)
+        })
         .collect::<Option<_>>()?;
     env::join_paths(paths).ok()
 }
@@ -66,8 +90,10 @@ fn user_home(user: &str) -> Option<PathBuf> {
     }
 }
 
-fn resolve(path: &Path, links_left: usize) -> Option<PathBuf> {
-    if let Ok(resolved) = path.canonicalize() {
+fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Option<PathBuf> {
+    if excluded.is_none()
+        && let Ok(resolved) = path.canonicalize()
+    {
         return Some(resolved);
     }
     // Keep a missing external bundle's resolved name so the CLI can report it.
@@ -80,17 +106,20 @@ fn resolve(path: &Path, links_left: usize) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                match resolved.canonicalize() {
-                    Ok(actual) => resolved = actual,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if let Ok(target) = resolved.read_link() {
-                            resolved = resolve(
-                                &resolved.parent()?.join(target),
-                                links_left.checked_sub(1)?,
-                            )?;
-                        }
+                if excluded.is_some_and(|root| resolved.starts_with(root)) {
+                    return None;
+                }
+                match resolved.symlink_metadata() {
+                    Ok(info) if info.is_symlink() => {
+                        let target = resolved.parent()?.join(resolved.read_link().ok()?);
+                        resolved = resolve(&target, links_left.checked_sub(1)?, excluded)?;
                     }
+                    Ok(_) => resolved = resolved.canonicalize().ok()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
                     Err(_) => return None,
+                }
+                if excluded.is_some_and(|root| resolved.starts_with(root)) {
+                    return None;
                 }
             }
             _ => resolved.push(component.as_os_str()),
@@ -147,6 +176,17 @@ mod tests {
                 normalize(&repo, CODEX, dangling.as_os_str()).as_deref(),
                 Some(missing.as_os_str())
             );
+            let store = base.join("certs");
+            fs::create_dir(&store).unwrap();
+            std::os::unix::fs::symlink(&cert, store.join("external.pem")).unwrap();
+            std::os::unix::fs::symlink(&missing, store.join("pending.pem")).unwrap();
+            assert_eq!(
+                normalize(&repo, "SSL_CERT_DIR", store.as_os_str()).as_deref(),
+                Some(store.as_os_str())
+            );
+            std::os::unix::fs::symlink(&cert, repo.join("reference")).unwrap();
+            std::os::unix::fs::symlink(repo.join("reference"), store.join("linked.pem")).unwrap();
+            assert_eq!(normalize(&repo, "SSL_CERT_DIR", store.as_os_str()), None);
         }
     }
 }
