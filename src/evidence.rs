@@ -1,5 +1,5 @@
 use crate::commit::Repository;
-use crate::spool::{Spool, TextKind, read_range};
+use crate::spool::{Spool, TextKind, read_range, visit_range};
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
 use std::io;
@@ -626,9 +626,16 @@ impl Batches {
     pub fn largest(&self) -> usize {
         self.ranges.iter().map(|r| r.len()).max().unwrap_or(0)
     }
-    pub fn append(&mut self, index: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+    pub fn size(&self, index: usize) -> usize {
+        self.ranges.get(index).map_or(0, |r| r.len())
+    }
+    pub fn visit(
+        &mut self,
+        index: usize,
+        visit: &mut impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         if let Some(file) = &mut self.file {
-            read_range(file, self.ranges[index].clone(), bytes)?;
+            visit_range(file, self.ranges[index].clone(), visit)?;
         }
         Ok(())
     }
@@ -672,7 +679,12 @@ mod tests {
         let mut recovered = String::new();
         for i in 0..batches.count() {
             let mut bytes = vec![];
-            batches.append(i, &mut bytes).unwrap();
+            batches
+                .visit(i, &mut |part| {
+                    bytes.extend_from_slice(part);
+                    Ok(())
+                })
+                .unwrap();
             let text = String::from_utf8(bytes).unwrap();
             let header = format!(
                 "# Dataset: {name}\n[Dataset byte offset: {}]\n",

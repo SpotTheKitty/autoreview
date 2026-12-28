@@ -187,6 +187,26 @@ pub fn read_range(input: &mut File, range: Range<usize>, bytes: &mut Vec<u8>) ->
     input.read_exact(&mut bytes[start..])
 }
 
+pub fn visit_range(
+    input: &mut File,
+    range: Range<usize>,
+    visit: &mut impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+    input.seek(SeekFrom::Start(range.start as u64))?;
+    let mut remaining = range.len();
+    let mut buf = [0; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buf.len());
+        input.read_exact(&mut buf[..n])?;
+        visit(&buf[..n])?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
