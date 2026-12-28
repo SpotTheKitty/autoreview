@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const revisions = {
   tagged: "4c846a0888237bb5d255af8c4f21b62acf30b82e", // OpenClaw v2026.12.22
-  candidate: "3aa465a311951a1a4f38a74dbdfb7f49a781e789",
+  candidate: "7bdf0fa1ea3f66149b94f8aefeafcb57e823ddd3",
 };
 const [tagged, candidate] = process.argv.slice(2).map(p => fs.realpathSync.native(p));
 assert.ok(tagged && candidate && tagged !== candidate, "expected the tagged and candidate checkouts");
@@ -34,28 +34,32 @@ try {
   });
   const worker = fileURLToPath(new URL("./fixtures/capture-upgrade.mjs", import.meta.url));
   const observed = [];
-  let firstMember;
-  let firstBytes;
+  const captures = [];
   // A fresh process must read each predecessor's SQLite index at its original paths.
   // Moving or reconstructing the database would discard the directory identities.
   for (const [phase, cwd] of [
-    ["seed-release", tagged], ["upgrade", candidate], ["replace", candidate], ["superseded", candidate],
+    ["seed-release", tagged], ["upgrade", candidate], ["replace", candidate],
+    ["superseded", candidate], ["verify-final", candidate],
   ]) {
     const output = execFileSync(process.execPath, [
       "--disable-warning=ExperimentalWarning", "--import", "./scripts/tsx.mjs", worker, phase, root,
-    ], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 240_000 });
+    ], { cwd, env, input: JSON.stringify(captures), encoding: "utf8", stdio: ["pipe", "pipe", "inherit"], timeout: 240_000 });
     const lines = output.split(/\r?\n/).filter(line => line.startsWith("[capture-phase] "));
     assert.equal(lines.length, 1, phase + " must emit one terminal receipt");
-    const row = JSON.parse(lines[0].slice("[capture-phase] ".length));
+    const { capture, ...row } = JSON.parse(lines[0].slice("[capture-phase] ".length));
     assert.equal(row.phase, phase);
-    if (phase === "replace") {
-      firstMember = fs.realpathSync.native(path.resolve(root, row.firstMember));
-      assert(firstMember.startsWith(path.join(root, "superseded", "package", "vendor-data") + path.sep));
-      firstBytes = fs.readFileSync(firstMember);
+    if (capture) {
+      const vendor = path.join(root, "superseded", "package", "vendor-data");
+      assert.equal(path.dirname(capture.witness.root), vendor);
+      assert(fs.realpathSync.native(capture.member).startsWith(capture.witness.root + path.sep));
+      captures.push(capture);
     }
     observed.push(row);
   }
-  assert.deepEqual(fs.readFileSync(firstMember), firstBytes, "superseded member survives clean reinstall");
+  assert.deepEqual(captures.map(c => c.name), ["first.node", "second.node", "third.node"]);
+  for (const { member, name } of captures) {
+    assert.equal(fs.readFileSync(member, "utf8"), "synthetic native member " + name + "\n");
+  }
   console.log(JSON.stringify({ revisions, platform: process.platform, arch: process.arch, observed }));
 } finally {
   fs.rmSync(root, { recursive: true, maxRetries: 4, retryDelay: 250 });

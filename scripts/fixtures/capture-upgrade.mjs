@@ -6,6 +6,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [phase, root] = process.argv.slice(2);
+const previousCaptures = JSON.parse(fs.readFileSync(0, "utf8"));
 assert.equal(path.dirname(process.env.OPENCLAW_STATE_DIR), root);
 assert.equal(process.env.HOME, path.join(root, "profile"));
 assert.equal(fs.realpathSync.native(root), root);
@@ -85,7 +86,22 @@ async function receipt(site, filename) {
   const generation = path.dirname(path.dirname(namespace.capturedRoot));
   assert.equal(path.dirname(generation), fs.realpathSync.native(site.captures));
   assert(fs.lstatSync(path.join(generation, "owner.sqlite")).isFile());
-  return { saved, namespace, generation, artifact };
+  if (namespace.redirectedGeneration) {
+    assert.equal(generation, namespace.redirectedGeneration.root);
+    await assertGenerationIdentity(namespace.redirectedGeneration);
+  }
+  return { index, saved, namespace, generation, artifact };
+}
+
+async function assertGenerationIdentity(witness) {
+  // The tagged source predates both the witness and its identity format.
+  const { readSqliteDatabaseAdmissionIdentity } = await load("infra/sqlite-worker-identity");
+  const directory = fs.lstatSync(witness.root, { bigint: true });
+  const owner = fs.lstatSync(path.join(witness.root, "owner.sqlite"), { bigint: true });
+  assert(directory.isDirectory() && owner.isFile());
+  assert.equal(owner.nlink, 1n);
+  assert.equal(readSqliteDatabaseAdmissionIdentity(directory), witness.directoryIdentity);
+  assert.equal(readSqliteDatabaseAdmissionIdentity(owner), witness.tokenIdentity);
 }
 
 function capture(site, filename, releasedArtifact) {
@@ -159,6 +175,46 @@ function assertNeighbor(site, namespace) {
   assert.equal(fs.readFileSync(path.join(namespace.capturedRoot, "content", members[0][0]), "utf8"), notice);
 }
 
+function captureRecord(name, current) {
+  return { name, namespace: current.namespace.capturedRoot, witness: current.namespace.redirectedGeneration,
+    member: current.artifact.capturedPath };
+}
+
+async function assertSelection(site, filename, current, prior) {
+  // The parent holds the publications from earlier processes. A rewritten index
+  // and matching replacement files cannot become their own expected values.
+  assert.deepEqual(current.saved.priorGenerationOutputs ?? {},
+    Object.fromEntries(prior.map(c => [c.namespace, c.witness])));
+  const source = path.join(site.pkg, filename);
+  assert.deepEqual(Object.keys(current.saved.nativeArtifacts), [source]);
+  assert.deepEqual(Object.keys(current.saved.nativeNamespaces), [current.namespace.capturedRoot]);
+  assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
+  const cache = createPluginCache();
+  try {
+    const roots = resolvePluginInstallRoots({ ...process.env, OPENCLAW_STATE_DIR: site.stateDir });
+    withPluginInstallRoots(roots, () => withPluginSourceCaptureStorage({ stateDir: site.stateDir, placement: "state" }, () => {
+      preparePluginNativeAdmissions(current.index, cache);
+      const state = nativeAdmissionStateFor(cache);
+      assert.deepEqual([...state.files], [[source, current.artifact]]);
+      assert.deepEqual([...state.namespaces.keys()], [current.namespace.capturedRoot]);
+    }));
+  } finally {
+    await cache[Symbol.asyncDispose]();
+  }
+  for (const { witness, member: earlierMember, name } of prior) {
+    const priorRoot = witness.root;
+    assert.notEqual(current.generation, priorRoot);
+    await assertGenerationIdentity(witness);
+    assert.equal(fs.readFileSync(earlierMember, "utf8"), memberBytes(name));
+    for (const member of Object.values(current.namespace.members)) {
+      const relative = path.relative(priorRoot, member.source);
+      assert(relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative),
+        "a previous capture was copied as package input");
+    }
+  }
+  assertNeighbor(site, current.namespace);
+}
+
 async function relocate(label, filename) {
   const old = locations(label), clean = locations(label, true);
   fs.mkdirSync(clean.vendor, { recursive: true });
@@ -196,9 +252,11 @@ async function qualify() {
     assert.deepEqual((await receipt(redirected, first)).saved, prior.saved);
     await relocate("redirected", second);
     assert.equal(fs.readFileSync(prior.artifact.capturedPath, "utf8"), memberBytes(first));
-    const current = await capture(await seed("superseded"), first);
-    assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
+    const site = await seed("superseded");
+    const current = await capture(site, first);
+    await assertSelection(site, first, current, []);
     return {
+      capture: captureRecord(first, current),
       taggedMember: {
         name: first, sha256: replay.artifact.contentHash, bytes: replay.artifact.sizeBytes,
         sourceIdentityPreserved: true, sameCapturePath: replay.artifact.capturedPath === original.artifact.capturedPath,
@@ -207,27 +265,19 @@ async function qualify() {
     };
   }
   const site = locations("superseded");
-  if (phase === "replace") {
-    const before = await receipt(site, first);
-    const current = await capture(site, second);
-    assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
-    assert.notEqual(current.generation, before.generation);
-    assert(!Object.values(current.namespace.members).some(m => m.source.startsWith(before.generation + path.sep)));
-    assertNeighbor(site, current.namespace);
-    assert.equal(fs.readFileSync(before.artifact.capturedPath, "utf8"), memberBytes(first));
-    return {
-      witnessedReplacement: true, adjacentCompanionRetained: true,
-      firstMember: path.relative(root, before.artifact.capturedPath),
-    };
-  }
-  assert.equal(phase, "superseded");
-  const before = await receipt(site, second);
-  assert.equal(before.namespace.redirectedGeneration?.root, before.generation);
-  await assert.rejects(capture(site, third), recovery);
-  assert.deepEqual((await receipt(site, second)).saved, before.saved);
-  await relocate("superseded", third);
-  assert.equal(fs.readFileSync(before.artifact.capturedPath, "utf8"), memberBytes(second));
-  return { supersededRefused: true, cleanReload: true, priorPreserved: true };
+  const names = [first, second, third];
+  const count = ["replace", "superseded", "verify-final"].indexOf(phase) + 1;
+  assert(count > 0);
+  assert.deepEqual(previousCaptures.map(c => c.name), names.slice(0, count));
+  const previous = previousCaptures.at(-1);
+  const before = await receipt(site, previous.name);
+  assert.deepEqual(captureRecord(previous.name, before), previous);
+  await assertSelection(site, previous.name, before, previousCaptures.slice(0, -1));
+  if (phase === "verify-final") return { coldReload: true, priorGenerations: 2, activeGrants: 1 };
+  const filename = names[count];
+  const current = await capture(site, filename);
+  await assertSelection(site, filename, current, previousCaptures);
+  return { capture: captureRecord(filename, current), priorGenerations: count, adjacentCompanionRetained: true };
 }
 
 try {
