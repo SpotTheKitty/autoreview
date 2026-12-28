@@ -27,7 +27,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
-                (inputs.suite == 'components-c' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
+                (inputs.suite == 'components-c' && '5ef4c8774678675629e343a9f69c08dfb50ddb78') ||
                 (inputs.suite == 'capture-holder' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
