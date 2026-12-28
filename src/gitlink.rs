@@ -15,7 +15,7 @@ pub enum Source<'a> {
 #[derive(Default)]
 struct Section {
     path: Option<String>,
-    value: Option<String>,
+    url: Option<String>,
 }
 
 // Ask Git to parse the actual selected .gitmodules object. Includes and
@@ -104,48 +104,38 @@ fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Option<Vec
     Ok(Some(raw))
 }
 
-fn sections<'a>(raw: &'a [u8], wanted: &str) -> io::Result<BTreeMap<&'a str, Section>> {
-    let mut sections = BTreeMap::<&str, Section>::new();
-    for record in std::str::from_utf8(raw)
-        .map_err(io::Error::other)?
-        .split_terminator('\0')
-    {
-        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
-        let Some((section, field)) = key
-            .strip_prefix("submodule.")
-            .and_then(|s| s.rsplit_once('.'))
-        else {
-            continue;
-        };
-        if field != "path" && field != wanted {
-            continue;
-        }
-        if !record.contains('\n') {
-            return Err(io::Error::other("missing .gitmodules mapping value"));
-        }
-        let section = sections.entry(section).or_default();
-        let target = if field == "path" {
-            &mut section.path
-        } else {
-            &mut section.value
-        };
-        // Git reads the working .gitmodules with overwrite enabled and ignores
-        // unknown ignore values. Evidence URL mapping still requires one value.
-        if field == "ignore" && Ignore::parse(value).is_none() {
-            continue;
-        }
-        if target.replace(value.to_owned()).is_some() && wanted == "url" {
-            return Err(io::Error::other("ambiguous .gitmodules mapping"));
-        }
-    }
-    Ok(sections)
+fn module_fields(raw: &[u8]) -> io::Result<impl Iterator<Item = (&str, &str, Option<&str>)>> {
+    let text = std::str::from_utf8(raw).map_err(io::Error::other)?;
+    Ok(text.split_terminator('\0').filter_map(|record| {
+        let (key, value) = record
+            .split_once('\n')
+            .map_or((record, None), |(k, v)| (k, Some(v)));
+        let (module, field) = key.strip_prefix("submodule.")?.rsplit_once('.')?;
+        Some((module, field, value))
+    }))
 }
 
 fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
     let raw = module_config(repo, source)?.unwrap_or_default();
+    let mut sections = BTreeMap::<&str, Section>::new();
+    for (name, field, value) in module_fields(&raw)? {
+        if !matches!(field, "path" | "url") {
+            continue;
+        }
+        let value = value.ok_or_else(|| io::Error::other("missing .gitmodules mapping value"))?;
+        let section = sections.entry(name).or_default();
+        let target = if field == "path" {
+            &mut section.path
+        } else {
+            &mut section.url
+        };
+        if target.replace(value.to_owned()).is_some() {
+            return Err(io::Error::other("ambiguous .gitmodules mapping"));
+        }
+    }
     let mut result = BTreeMap::new();
-    for Section { path, value } in sections(&raw, "url")?.into_values() {
-        if let (Some(path), Some(url)) = (path, value)
+    for Section { path, url } in sections.into_values() {
+        if let (Some(path), Some(url)) = (path, url)
             && result.insert(path, url).is_some()
         {
             return Err(io::Error::other("ambiguous .gitmodules submodule path"));
@@ -227,19 +217,33 @@ pub fn status_policies(
         Some(working) => working,
         None => module_config(repo, Source::Index(private_index))?.unwrap_or_default(),
     };
-    let mut mapped = BTreeSet::new();
-    for (name, section) in sections(&modules, "ignore")? {
-        let Some(path) = section.path else { continue };
-        if let Some(policy) = policies.get_mut(&path) {
-            if !mapped.insert(path) {
-                return Err(io::Error::other("ambiguous .gitmodules submodule path"));
+    let mut names = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    let mut ignores = BTreeMap::new();
+    // Status uses Git's last path registration. A repeated subsection can
+    // reassign its old path; URL attribution above still rejects ambiguity.
+    for (name, field, value) in module_fields(&modules)? {
+        if !matches!(field, "path" | "ignore") {
+            continue;
+        }
+        let value = value.ok_or_else(|| io::Error::other("missing .gitmodules status value"))?;
+        if field == "path" && !value.starts_with('-') {
+            if let Some(old) = paths.insert(name, value) {
+                names.remove(old);
             }
-            let fallback = section
-                .value
-                .as_deref()
-                .and_then(Ignore::parse)
-                .unwrap_or(default);
-            *policy = setting(&format!("submodule.{name}.ignore"), fallback)?;
+            names.insert(value, name);
+        } else if field == "ignore"
+            && let Some(mode) = Ignore::parse(value)
+        {
+            ignores.insert(name, mode);
+        }
+    }
+    for (path, policy) in &mut policies {
+        if let Some(name) = names.get(path.as_str()) {
+            *policy = setting(
+                &format!("submodule.{name}.ignore"),
+                ignores.get(name).copied().unwrap_or(default),
+            )?;
         }
     }
     Ok(policies)

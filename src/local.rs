@@ -947,11 +947,40 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
     check_dirty(repo, DirtyCheck::Auto)
 }
 
+fn nested_shows_untracked(repo: &Repository) -> io::Result<bool> {
+    // Git runs nested status without -u when the parent requests untracked
+    // contents. Only then does the child's own status default apply.
+    match repo
+        .read(
+            &[
+                "config",
+                "--includes",
+                "--null",
+                "--default",
+                "normal",
+                "--get",
+                "status.showUntrackedFiles",
+            ],
+            32,
+        )?
+        .as_slice()
+    {
+        b"no\0" => Ok(false),
+        b"normal\0" | b"all\0" => Ok(true),
+        _ => Err(io::Error::other("invalid Git untracked files mode")),
+    }
+}
+
 fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
     use crate::gitlink::Ignore;
     let head = repo.head_state()?;
     let local = local_git(repo, &head, false)?;
-    if !matches!(check, DirtyCheck::Nested { untracked: false })
+    let show_untracked = match check {
+        DirtyCheck::Nested { untracked: true } => nested_shows_untracked(repo)?,
+        DirtyCheck::Nested { untracked: false } => false,
+        DirtyCheck::Auto | DirtyCheck::Evidence => true,
+    };
+    if show_untracked
         && !repo
             .files(false, 16_000_000, Some(&local.dir.path().join("index")))?
             .paths
@@ -995,7 +1024,7 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
             &local.links,
             &dir,
             local.has_ignore_config,
-            matches!(check, DirtyCheck::Nested { untracked: true }),
+            matches!(check, DirtyCheck::Nested { .. }) && show_untracked,
         )?
     };
     for path in working.split(|&b| b == 0).filter(|p| !p.is_empty()) {
@@ -1417,6 +1446,9 @@ mod tests {
         assert!(!selected() && strict());
         ignores("none");
         assert!(selected());
+        git(&nested, &["config", "status.showUntrackedFiles", "no"]);
+        assert!(!selected() && strict());
+        git(&nested, &["config", "--unset", "status.showUntrackedFiles"]);
         ignores("untracked");
         assert!(!selected() && strict());
         fs::write(nested.join("tracked"), "working\n").unwrap();
@@ -1458,6 +1490,15 @@ mod tests {
         assert!(!selected() && strict());
         ignores("none");
         assert!(selected());
+        git(root, &["sparse-checkout", "disable"]);
+        let visible = "[submodule \"alpha\"]\npath=dep\nignore=none\n";
+        let hidden = "[submodule \"zulu\"]\npath=dep\nignore=dirty\n";
+        for (first, last, dirty) in [(visible, hidden, false), (hidden, visible, true)] {
+            fs::write(root.join(".gitmodules"), format!("{first}{last}")).unwrap();
+            git(root, &["commit", "-qam", "ordered path mapping"]);
+            assert_eq!(selected(), dirty);
+            assert!(strict());
+        }
     }
 
     #[test]
