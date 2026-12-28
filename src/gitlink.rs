@@ -20,13 +20,13 @@ struct Section {
 
 // Ask Git to parse the actual selected .gitmodules object. Includes and
 // repository-local URL overrides have no authority over the reviewed pin.
-fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
+fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Option<Vec<u8>>> {
     let mut scratch = None;
     let selected = match source {
-        Source::Absent => return Ok(BTreeMap::new()),
+        Source::Absent => return Ok(None),
         Source::Working => {
             let Some((file, meta)) = repo.open_working_file(".gitmodules")? else {
-                return Ok(BTreeMap::new());
+                return Ok(None);
             };
             if meta.len() > CAPTURE_LIMIT as u64 {
                 return Err(io::Error::other(
@@ -70,7 +70,7 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
             };
             let raw = repo.read(&args, 32768)?;
             if raw.is_empty() {
-                return Ok(BTreeMap::new());
+                return Ok(None);
             }
             let fields: Vec<_> = std::str::from_utf8(&raw)
                 .map_err(io::Error::other)?
@@ -101,25 +101,29 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
         CAPTURE_LIMIT,
     )?;
     drop(scratch);
+    Ok(Some(raw))
+}
+
+fn module_fields(raw: &[u8]) -> io::Result<impl Iterator<Item = (&str, &str, Option<&str>)>> {
+    let text = std::str::from_utf8(raw).map_err(io::Error::other)?;
+    Ok(text.split_terminator('\0').filter_map(|record| {
+        let (key, value) = record
+            .split_once('\n')
+            .map_or((record, None), |(k, v)| (k, Some(v)));
+        let (module, field) = key.strip_prefix("submodule.")?.rsplit_once('.')?;
+        Some((module, field, value))
+    }))
+}
+
+fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
+    let raw = module_config(repo, source)?.unwrap_or_default();
     let mut sections = BTreeMap::<&str, Section>::new();
-    for record in std::str::from_utf8(&raw)
-        .map_err(io::Error::other)?
-        .split_terminator('\0')
-    {
-        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
-        let Some((section, field)) = key
-            .strip_prefix("submodule.")
-            .and_then(|s| s.rsplit_once('.'))
-        else {
-            continue;
-        };
+    for (name, field, value) in module_fields(&raw)? {
         if !matches!(field, "path" | "url") {
             continue;
         }
-        if !record.contains('\n') {
-            return Err(io::Error::other("missing .gitmodules mapping value"));
-        }
-        let section = sections.entry(section).or_default();
+        let value = value.ok_or_else(|| io::Error::other("missing .gitmodules mapping value"))?;
+        let section = sections.entry(name).or_default();
         let target = if field == "path" {
             &mut section.path
         } else {
@@ -138,6 +142,115 @@ fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, St
         }
     }
     Ok(result)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ignore {
+    None,
+    Untracked,
+    Dirty,
+    All,
+}
+
+impl Ignore {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "untracked" => Some(Self::Untracked),
+            "dirty" => Some(Self::Dirty),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+pub fn status_policies(
+    repo: &Repository,
+    links: &[String],
+    private_index: &str,
+    configured: bool,
+    global: Ignore,
+    nested_untracked: bool,
+) -> io::Result<BTreeMap<String, Ignore>> {
+    if links.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    // Read only the effective ignore settings from Git, once per repository.
+    // Repository config overrides the matching .gitmodules subsection by name.
+    let raw = if configured {
+        repo.read(
+            &[
+                "config",
+                "--includes",
+                "--null",
+                "--get-regexp",
+                r"^submodule\..*\.ignore$",
+            ],
+            1_000_000,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut overrides = BTreeMap::new();
+    for record in std::str::from_utf8(&raw)
+        .map_err(io::Error::other)?
+        .split_terminator('\0')
+    {
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        overrides.insert(key, value);
+    }
+    let setting = |key: &str, fallback: Ignore| match overrides.get(key) {
+        Some(raw) => Ignore::parse(raw)
+            .ok_or_else(|| io::Error::other("invalid Git submodule ignore setting")),
+        None => Ok(fallback),
+    };
+    // git status -uno sets ignore_untracked_in_submodules after reading diff
+    // settings. A named submodule override takes precedence over that flag.
+    let default = match global {
+        Ignore::None if !nested_untracked => Ignore::Untracked,
+        other => other,
+    };
+    let mut policies: BTreeMap<_, _> = links.iter().map(|path| (path.clone(), default)).collect();
+    // Git falls back to the index when sparse checkout omits .gitmodules.
+    // Staged changes already selected local review, so this index matches HEAD.
+    let modules = match module_config(repo, Source::Working)? {
+        Some(working) => working,
+        None => module_config(repo, Source::Index(private_index))?.unwrap_or_default(),
+    };
+    let mut names = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    let mut ignores = BTreeMap::new();
+    // Status uses Git's last path registration. A repeated subsection can
+    // reassign its old path; URL attribution above still rejects ambiguity.
+    for (name, field, value) in module_fields(&modules)? {
+        // Match Git's check_submodule_name before registering the status path.
+        if name.is_empty()
+            || name.split(['/', '\\']).any(|part| part == "..")
+            || !matches!(field, "path" | "ignore")
+        {
+            continue;
+        }
+        let value = value.ok_or_else(|| io::Error::other("missing .gitmodules status value"))?;
+        if field == "path" && !value.starts_with('-') {
+            if let Some(old) = paths.insert(name, value) {
+                names.remove(old);
+            }
+            names.insert(value, name);
+        } else if field == "ignore"
+            && let Some(mode) = Ignore::parse(value)
+        {
+            ignores.insert(name, mode);
+        }
+    }
+    for (path, policy) in &mut policies {
+        if let Some(name) = names.get(path.as_str()) {
+            *policy = setting(
+                &format!("submodule.{name}.ignore"),
+                ignores.get(name).copied().unwrap_or(default),
+            )?;
+        }
+    }
+    Ok(policies)
 }
 
 pub struct Mappings {
