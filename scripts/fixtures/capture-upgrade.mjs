@@ -11,10 +11,12 @@ assert.equal(process.env.HOME, path.join(root, "profile"));
 assert.equal(fs.realpathSync.native(root), root);
 const load = (module) => import(pathToFileURL(path.resolve("src", module + ".ts")).href);
 const { createPluginCache, withPluginCache } = await load("plugins/plugin-cache");
-const { preparePluginNativeAdmissions, settlePluginNativeAdmissions } = await load("plugins/plugin-native-admission-state");
+const { nativeAdmissionStateFor, preparePluginNativeAdmissions, settlePluginNativeAdmissions } = await load("plugins/plugin-native-admission-state");
 const { createPluginNativeAdmission } = await load("plugins/plugin-native-admission");
+const { pluginSourceIdentityChangedOnlyByCtime, pluginSourceStatIdentity } = await load("plugins/plugin-source-file");
 const { withPluginSourceAdmissionPublisher } = await load("plugins/plugin-source-admission-context");
 const { createPluginSourceAdmissionPublisher } = await load("plugins/plugin-source-admission-store");
+const { resolvePluginInstallRoots, withPluginInstallRoots } = await load("plugins/install-root-context");
 const { withPluginSourceCaptureStorage } = await load("plugins/plugin-source-capture-context");
 const { retainPluginSourceCaptureInstance } = await load("plugins/plugin-source-capture-directory");
 const { readCurrentInstalledPluginIndex } = await load("plugins/installed-plugin-index-store");
@@ -86,10 +88,16 @@ async function receipt(site, filename) {
   return { saved, namespace, generation, artifact };
 }
 
-async function capture(site, filename) {
+function capture(site, filename, releasedArtifact) {
+  // The native publisher only commits generations in this installation's state root.
+  const roots = resolvePluginInstallRoots({ ...process.env, OPENCLAW_STATE_DIR: site.stateDir });
+  return withPluginInstallRoots(roots, () => captureMember(site, filename, releasedArtifact));
+}
+
+async function captureMember(site, filename, releasedArtifact) {
   const { stateDir, pkg } = site;
   const source = path.join(pkg, filename);
-  fs.writeFileSync(source, memberBytes(filename), { flag: "wx" });
+  if (!releasedArtifact) fs.writeFileSync(source, memberBytes(filename), { flag: "wx" });
   const index = await readIndex(stateDir);
   assert.equal(index?.plugins[0]?.rootDir, pkg);
   const publish = createPluginSourceAdmissionPublisher({ stateDir });
@@ -97,6 +105,7 @@ async function capture(site, filename) {
   const instance = retainPluginSourceCaptureInstance(stateDir, "state");
   const cache = createPluginCache();
   let acknowledgements = 0;
+  let selected;
   try {
     const directory = instance.createDirectory("probe-");
     await withPluginSourceCaptureStorage({ stateDir, placement: "state" }, () =>
@@ -107,21 +116,39 @@ async function capture(site, filename) {
         return acknowledged;
       }, async () => {
         preparePluginNativeAdmissions(index, cache);
+        if (releasedArtifact) assert.deepEqual(nativeAdmissionStateFor(cache).files.get(source), releasedArtifact);
         const admission = createPluginNativeAdmission(pkg, directory, undefined, undefined, instance.managedRoot);
         const bytes = fs.readFileSync(source);
         const digest = hash(bytes);
-        const member = admission.materialize(source, pkg, path.join(directory, filename), fs.statSync(source, { bigint: true }));
+        const target = path.join(directory, filename);
+        const stat = fs.statSync(source, { bigint: true });
+        const member = admission.materialize(source, pkg, target, stat);
         assert.ok(member);
+        if (releasedArtifact) {
+          assert.equal(digest, releasedArtifact.contentHash);
+          assert.equal(bytes.length, releasedArtifact.sizeBytes);
+          assert.deepEqual(fs.readFileSync(target), bytes);
+          assert.deepEqual(fs.readFileSync(member.path), bytes);
+          // Linking the selection can update ctime. The source file identity and
+          // content survive even when admission chooses a new capture directory.
+          for (const identity of [pluginSourceStatIdentity(stat), member.fact.sourceIdentity]) {
+            assert(pluginSourceIdentityChangedOnlyByCtime(releasedArtifact.sourceIdentity, identity));
+          }
+        }
         member.record({ contentHash: digest, sizeBytes: bytes.length });
         admission.finish({ sourceDigest: digest, signature: digest });
         await settlePluginNativeAdmissions(cache);
+        selected = member.fact;
       })),
     );
-    assert.equal(acknowledgements, 1);
+    // The native publisher skips a write when the installed receipt already matches.
+    if (!releasedArtifact || acknowledgements) assert.equal(acknowledgements, 1);
   } finally {
     try { await cache[Symbol.asyncDispose](); } finally { await instance.releaseAsync(); }
   }
-  return receipt(site, filename);
+  const result = await receipt(site, filename);
+  assert.deepEqual(result.artifact, selected);
+  return result;
 }
 
 function assertNeighbor(site, namespace) {
@@ -158,7 +185,8 @@ async function qualify() {
   }
   if (phase === "upgrade") {
     const ordinary = locations("ordinary");
-    await receipt(ordinary, first);
+    const original = await receipt(ordinary, first);
+    const replay = await capture(ordinary, first, original.artifact);
     const next = await capture(ordinary, second);
     assertNeighbor(ordinary, next.namespace);
     const redirected = locations("redirected");
@@ -170,7 +198,13 @@ async function qualify() {
     assert.equal(fs.readFileSync(prior.artifact.capturedPath, "utf8"), memberBytes(first));
     const current = await capture(await seed("superseded"), first);
     assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
-    return { ordinaryReload: true, taggedRedirectedRefused: true, cleanReload: true };
+    return {
+      taggedMember: {
+        name: first, sha256: replay.artifact.contentHash, bytes: replay.artifact.sizeBytes,
+        sourceIdentityPreserved: true, sameCapturePath: replay.artifact.capturedPath === original.artifact.capturedPath,
+      },
+      ordinaryReload: true, taggedRedirectedRefused: true, cleanReload: true,
+    };
   }
   const site = locations("superseded");
   if (phase === "replace") {
