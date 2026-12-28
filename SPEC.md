@@ -26,7 +26,7 @@ Homebrew still installs the v0.12.0 Python release. The native repository has no
 
 | Open release gate | Evidence required to close it |
 | --- | --- |
-| Drop-in behavior | Repeat the corrected submodule selection and explicit local reviews across the six runner targets. Stream ordinary tracked local patches beyond 64 MiB. With 128 moderately sized files, the released helper accepted all nine dry runs. The native binary accepted staged, unstaged and split queues at 67,026,301 patch bytes and rejected all three at 67,157,365 bytes. All 18 invocations preserved existing outputs and made no provider request. Repeat the macOS ARM64 model-selection comparison on the five other native targets. [Compatibility and test gates](#test-and-migration-gates) |
+| Drop-in behavior | Match the released target selection and explicit local review for nested Git line-ending settings on all six runners. Stream staged, unstaged and split queues beyond 64 MiB, including one ordinary file larger than 64 MiB. Preserve the existing bound on mixed-source capture and verify complete delivery through multiple model passes. Repeat the macOS ARM64 model-selection comparison on the five other native targets. [Nested checkout cases](#nested-checkout-selection) · [Compatibility and test gates](#test-and-migration-gates) |
 | Saved Codex login | Keep the saved identity and managed policy while excluding personal profile instructions on every turn. Run the six native credential tests together on the candidate revision. [Upstream dependency](https://github.com/openai/codex/issues/55157) |
 | Gateway integration | Obtain SDK and security owner approval for protected-skill verification and settle how to recover an older redirected capture whose ownership cannot be verified. The dependent transport, worker and capture changes passed together on Windows 11 ARM64 and await landing. [Protected-skill PR](https://github.com/openclaw/openclaw/pull/233806) |
 | Hosted reviewers and release channels | Qualify the advertised reviewer accounts and the native Windows 11 x64 client. The repository runner inventory returned zero enrolled runners on December 28. Enroll the required Windows 11 x64 client, bind a signed tag to green candidate CI, verify the signed manifest, then verify fresh installs from each public channel and the Homebrew upgrade. [Release sequence](#release-order-and-recovery) |
@@ -176,6 +176,23 @@ Both Linux Homebrew runners installed the published v0.12.0 Python formula, upgr
 * Preserve prompt, evidence dataset and committed source-context behavior, deterministic ordering and location attribution. Preserve the reference's supported single-frame image decoding and limits, binary deletion metadata and bounded compressed SQL projection. Check admission before sending inputs. Keep mandatory instructions intact across passes.
 * Preserve text report, JSON report, status schema and exit codes. Test clean, filtered, findings, incorrect, incomplete, reviewer unavailable, missing report and failure after a successful first pass. Only the final terminal response for each pass can establish its outcome. Recheck the candidate before publishing. Keep machine status usable independently of a process exit code.
 * Keep the legacy version probe deterministic and side-effect free. Existing automation expects `autoreview source-sha256:<64 hex digits>` for the executing helper bytes. Specify and test how native bytes map to that legacy probe. Provide a separate machine-readable package version, source revision and build identity. Never use a Python source digest to identify a Rust executable.
+
+### Nested checkout selection
+
+At `c99edbf`, the Linux and macOS Rust tests exercised the submodule ignore policies. Both Windows jobs stopped at the same assertion after resetting a tracked file in the child. The macOS development install stayed on `f989a55`. [Windows x64 failure](https://github.com/openclaw/autoreview/actions/runs/52292654147/job/161720158191) · [Windows ARM64 failure](https://github.com/openclaw/autoreview/actions/runs/52292654147/job/161720158197)
+
+On macOS with Git 2.56, a disposable system config enabled `core.autocrlf`. The child contained a reset tracked file with CRLF working bytes and LF index bytes, plus one untracked file. The parent set `submodule.dep.ignore=untracked`. With an empty external global Git config file, the released helper projected the parent's line-ending setting into Git's recursive status command. The native reviewer evaluated the child independently. Changing only the tracked file's timestamp gave the same results. [Released scalar projection](https://github.com/openclaw/agent-skills/blob/f81a09ec6fc064dbdd8e3fd0da4f95efd0578857/skills/autoreview/scripts/autoreview#L921-L960) · [Native selection](https://github.com/openclaw/autoreview/blob/c99edbfcf8b37c226faa4baa085505fbdc1330f0/src/local.rs#L1004-L1076)
+
+| Parent `core.autocrlf` | Child `core.autocrlf` | Released `--mode auto` | Native `c99edbf` |
+| --- | --- | --- | --- |
+| `false` | `true` | Selected local, refused unbundled child contents | Reported clean main |
+| `true` | Unset | Reported clean main | Selected local, refused unbundled child contents |
+
+When the external config file was absent, the two executables agreed in both automatic cases. Explicit `--mode local --base HEAD` refused unbundled child contents for all four configurations. Every invocation exited 1. Qualification must compare the selected mode and terminal diagnostic as well as the exit code.
+
+### Large tracked patches
+
+At `f989a55`, the released helper accepted nine local dry runs with 128 tracked files. Rust accepted staged, unstaged and split queues at 67,026,301 unified patch bytes and rejected all three at 67,157,365 bytes. All 18 invocations preserved the index, working tree and previous outputs and made zero provider requests. A single tracked file also crossed the limit with ordinary 1,024-byte source lines. Verify both shapes. For ordinary files, count the bytes and line witnesses delivered across model passes. For a file with edits in both the index and working tree, apply its capture limit before writing oversized patches to temporary storage, and verify its source IDs when the review is admitted.
 
 ## Implementation boundaries
 
