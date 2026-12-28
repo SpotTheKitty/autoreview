@@ -13,6 +13,7 @@ import { parseArgs } from "node:util";
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
   "large-prompt": {type: "boolean"}, "proxy-fixture": {type:"boolean"},
+  "tls-fixture": {type:"boolean"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
   "claude-tools": {type:"string"},
 }});
@@ -23,6 +24,8 @@ assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
 const fixture = values["fixture-provider"] === true;
 const viaProxy = values["proxy-fixture"] === true;
 assert.ok(!viaProxy || (fixture && ["claude","pi"].includes(engine)));
+const explicitTrust = values["tls-fixture"] === true;
+assert.ok(!explicitTrust || (fixture && !viaProxy && ["claude","pi","openclaw"].includes(engine)));
 assert.ok(!fixture || ["codex","claude","pi","openclaw"].includes(engine));
 assert.ok(!values["large-prompt"] || (fixture && engine === "pi"));
 const largeInstruction = values["large-prompt"] ? "Review the threshold. ".repeat(200_000) : "";
@@ -92,6 +95,7 @@ function anthropicResponse(res, body) {
 
 let server, proxy;
 let requests = 0;
+let tlsConnections = 0;
 let delivered = false;
 let fixtureError;
 async function configureFixture() {
@@ -147,9 +151,9 @@ async function configureFixture() {
       res.writeHead(400).end();
     }
   };
-  if (engine === "codex") {
-    // The released named-provider route requires TLS and a trusted auth command.
-    // Both the private CA and synthetic credential live only in this fixture.
+  if (engine === "codex" || explicitTrust) {
+    // Only this fixture trusts its loopback CA. The reviewer changes cwd, so
+    // it must resolve the operator's external bundle before starting the CLI.
     const ca = join(root,"ca.crt"), caKey = join(root,"ca.key");
     const cert = join(root,"loopback.crt"), key = join(root,"loopback.key"), csr = join(root,"loopback.csr");
     const config = join(root,"tls.cnf");
@@ -158,11 +162,13 @@ async function configureFixture() {
     ssl("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture CA","-config",config,"-extensions","ca","-out",ca,"-keyout",caKey);
     ssl("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=loopback","-config",config,"-out",csr,"-keyout",key);
     ssl("x509","-req","-in",csr,"-CA",ca,"-CAkey",caKey,"-set_serial","1","-days","1","-extfile",config,"-extensions","server","-out",cert);
-    env.CODEX_CA_CERTIFICATE = ca;
+    if (engine === "codex") env.CODEX_CA_CERTIFICATE = ca;
+    else env.NODE_EXTRA_CA_CERTS = join("..","ca.crt");
     server = createTlsServer({key:readFileSync(key),cert:readFileSync(cert)},handle);
+    server.on("connection", () => { tlsConnections++; });
   } else server = createServer(handle);
   await new Promise((yes,no) => { server.once("error",no); server.listen(0,"127.0.0.1",yes); });
-  const url = (engine === "codex" ? "https" : "http") + "://127.0.0.1:" + server.address().port;
+  const url = (engine === "codex" || explicitTrust ? "https" : "http") + "://127.0.0.1:" + server.address().port;
   const home = join(root, "home");
   mkdirSync(home, {mode:0o700});
   Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
@@ -482,8 +488,27 @@ try {
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
+      if (explicitTrust && engine === "pi") {
+        // The identical CA inside the reviewed repository must not establish
+        // trust. Observe the failed handshake before accepting a failure verdict.
+        const inside = join(repo,"candidate-ca.pem");
+        writeFileSync(inside,readFileSync(join(root,"ca.crt")));
+        const previousReport = readFileSync(reportPath), previousConnections = tlsConnections, previousRequests = requests;
+        const negativeArgs = args.slice(args.indexOf("--mode"));
+        negativeArgs[negativeArgs.indexOf("--engine-timeout-seconds")+1] = "20";
+        const denied = spawn(native,negativeArgs,{cwd:repo,env:{...directEnv,PATH:path,NODE_EXTRA_CA_CERTS:inside},
+          stdio:"ignore",timeout:45000});
+        const failure = await new Promise((yes,no) => {denied.once("error",no);denied.once("close",yes);});
+        assert.equal(failure,1);
+        const rejected = JSON.parse(readFileSync(statusPath));
+        assert.ok(tlsConnections > previousConnections && requests === previousRequests,
+          `candidate CA reached ${tlsConnections-previousConnections} TLS connections and ${requests-previousRequests} HTTP requests (${rejected.reason})`);
+        assert.deepEqual(readFileSync(reportPath),previousReport);
+        assert.equal(rejected.report_produced,false);
+      }
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
-        streamed:!!values.stream,authenticated_proxy:viaProxy,requests:requests-start,location:"discount.js:3"}));
+        streamed:!!values.stream,authenticated_proxy:viaProxy,external_ca:explicitTrust,
+        requests:requests-start,location:"discount.js:3"}));
     }
     console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
       native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));

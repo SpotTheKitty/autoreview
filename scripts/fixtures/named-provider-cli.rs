@@ -152,7 +152,6 @@ fn main() {
             r#"{{"type":"turn.completed","usage":{{"input_tokens":11,"cached_input_tokens":1,"output_tokens":3,"reasoning_output_tokens":1}}}}"#
         );
         std::io::stdout().flush().unwrap();
-        vendor.env("CODEX_CA_CERTIFICATE", root.join("ca.pem"));
         vendor.args([
             "-c",
             &format!(
@@ -191,7 +190,6 @@ fn main() {
         )
         .unwrap();
         record("exec");
-        vendor.env("CODEX_CA_CERTIFICATE", root.join("ca.pem"));
     } else {
         assert!(!profile.join("config.toml").exists());
         // Linux's genuine Bubblewrap preflight needs the admitted vendor installation.

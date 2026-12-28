@@ -4,6 +4,8 @@
 
 * All five reviewers receive the operator’s proxy settings. Codex also preserves explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
 
+* Isolated reviewers retain external TLS trust bundles and certificate directories. Paths resolve before the reviewer changes its working directory. A repository-controlled CA is excluded.
+
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 
 * Local reviews honor per-driver Git diff algorithms and configured patch prefixes. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.

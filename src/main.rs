@@ -32,6 +32,7 @@ mod review;
 mod reviewer;
 mod skill;
 mod spool;
+mod trust_paths;
 mod verdict;
 mod wire;
 mod worktree;

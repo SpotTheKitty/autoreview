@@ -27,11 +27,6 @@ const PATH_KEYS: &[&str] = &[
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
-    "NODE_EXTRA_CA_CERTS",
-    "SSL_CERT_FILE",
-    "CURL_CA_BUNDLE",
-    "REQUESTS_CA_BUNDLE",
-    "CODEX_CA_CERTIFICATE",
     "AWS_CONFIG_FILE",
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
@@ -208,22 +203,20 @@ impl Context {
         };
         for (k, v) in env::vars_os() {
             let Some(name) = k.to_str() else { continue };
-            if name == "OPENCLAW_CONFIG_PATH" {
+            if name == "OPENCLAW_CONFIG_PATH" || crate::trust_paths::owns(name) {
                 continue;
             }
             if PATH_KEYS.contains(&name) {
                 if v.is_empty() || repo.require_external(Path::new(&v)).is_err() {
                     continue;
                 }
-            } else if matches!(name, "SSL_CERT_DIR" | "OPENCLAW_INCLUDE_ROOTS") {
+            } else if name == "OPENCLAW_INCLUDE_ROOTS" {
                 let paths: Vec<_> = env::split_paths(&v).collect();
                 if paths.is_empty() || paths.iter().any(|p| repo.require_external(p).is_err()) {
                     continue;
                 }
-                if name == "OPENCLAW_INCLUDE_ROOTS" {
-                    ctx.roots
-                        .extend(paths.iter().filter_map(|p| p.canonicalize().ok()));
-                }
+                ctx.roots
+                    .extend(paths.iter().filter_map(|p| p.canonicalize().ok()));
             } else if startup(&name.to_ascii_uppercase()) {
                 continue;
             }

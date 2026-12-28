@@ -20,6 +20,9 @@ async function fixture(args, control) {
   assert.equal(process.env.AMP_API_KEY,"fixture");
   assert.ok(process.env.HTTPS_PROXY === "http://user:fixture-proxy-token@127.0.0.1:3128");
   assert.equal(process.env.NO_PROXY,"fixture.invalid");
+  assert.equal(process.env.CURL_CA_BUNDLE,join(dirname(control),"operator.pem"));
+  assert.equal(process.env.SSL_CERT_DIR,undefined);
+  assert.equal(process.env.REQUESTS_CA_BUNDLE,undefined);
   assert.equal(process.env.PLUGINS,"all");
   assert.equal(realpathSync(process.cwd()), realpathSync(join(root,"empty")));
   assert.deepEqual(JSON.parse(readFileSync(path))["amp.mcpPermissions"],[
@@ -89,7 +92,8 @@ async function qualify(native, vendor, oracle) {
     writeFileSync(amp,"#!"+process.execPath+"\nprocess.argv.splice(2,0,'--fixture',"+JSON.stringify(control)+"); await import("+JSON.stringify(import.meta.url)+");\n");
     chmodSync(amp,0o755);
     const env={HOME:root,PATH:bin,TMPDIR:root,LANG:"C",AMP_API_KEY:"fixture",
-      HTTPS_PROXY:"http://user:fixture-proxy-token@127.0.0.1:3128",NO_PROXY:"fixture.invalid"};
+      HTTPS_PROXY:"http://user:fixture-proxy-token@127.0.0.1:3128",NO_PROXY:"fixture.invalid",
+      CURL_CA_BUNDLE:"../operator.pem",SSL_CERT_DIR:[root,repo].join(delimiter),REQUESTS_CA_BUNDLE:join(repo,"inside.pem")};
     const git=(...args)=>execFileSync(join(bin,"git"),["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false",...args],{cwd:repo,env});
     git("init","-q"); writeFileSync(join(repo,"discount.js"),"function discount(total) { return total > 100; }\n");
     git("add",".");git("commit","-qm","seeded threshold change");

@@ -302,6 +302,7 @@ try {
     HOME: home,
     USERPROFILE: home,
     CODEX_HOME: profile,
+    [hostnameOnly ? "SSL_CERT_FILE" : "CODEX_CA_CERTIFICATE"]: join("..", "ca.pem"),
     TMPDIR: scratch,
     TMP: scratch,
     TEMP: scratch,

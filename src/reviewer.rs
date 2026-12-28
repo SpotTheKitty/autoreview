@@ -182,6 +182,7 @@ pub struct Runner<'a> {
     profile: Option<PathBuf>,
     codex_features: codex_login::ReviewFeatures,
     proxy_env: Vec<(&'static str, std::ffi::OsString)>,
+    trust_env: Vec<(&'static str, std::ffi::OsString)>,
     codex_login: Option<codex_login::Login>,
     codex_provider: Option<crate::codex_provider::Route>,
     pending_codex_provider: Option<crate::codex_provider::Route>,
@@ -318,6 +319,10 @@ impl<'a> Runner<'a> {
         let mut codex_login = None;
         let mut codex_features = codex_login::ReviewFeatures::default();
         let proxy_env = crate::proxy::environment()?;
+        let trust_env = crate::trust_paths::environment(
+            &repo.root,
+            matches!(settings.engine, Engine::Codex | Engine::OpenClaw),
+        );
         let mut pending_codex_provider = None;
         if let Some(source) = profile
             .as_deref()
@@ -414,6 +419,7 @@ impl<'a> Runner<'a> {
             profile,
             codex_features,
             proxy_env,
+            trust_env,
             codex_login,
             codex_provider,
             pending_codex_provider,
@@ -426,6 +432,7 @@ impl<'a> Runner<'a> {
         let mut cmd = Command::new(&self.binary);
         cmd.env_clear()
             .current_dir(&self.workspace)
+            .envs(self.trust_env.iter().map(|(key, value)| (*key, value)))
             .env("PATH", &self.path);
         for (key, dir) in [
             ("HOME", "home"),
