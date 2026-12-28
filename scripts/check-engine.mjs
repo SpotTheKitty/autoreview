@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
   "large-prompt": {type: "boolean"}, "proxy-fixture": {type:"boolean"},
-  "tls-fixture": {type:"boolean"},
+  "tls-fixture": {type:"boolean"}, "staged-fixture": {type:"boolean"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
   "claude-tools": {type:"string"},
 }});
@@ -22,6 +22,8 @@ const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
 const engine = positionals[2];
 assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
 const fixture = values["fixture-provider"] === true;
+const stagedFixture = values["staged-fixture"] === true;
+assert.ok(!stagedFixture || (fixture && ["pi","claude"].includes(engine)));
 const viaProxy = values["proxy-fixture"] === true;
 assert.ok(!viaProxy || (fixture && ["claude","pi"].includes(engine)));
 const explicitTrust = values["tls-fixture"] === true;
@@ -39,8 +41,9 @@ const report = {findings: [{title: "Include the discount threshold", body: "An o
   overall_explanation: "The inclusive threshold became exclusive.", review_completion: "complete"};
 const checkPiCredentials = engine === "pi" && fixture && values.stream;
 if (checkPiCredentials) report.findings[0].body += " Provider values [REDACTED] and [REDACTED].";
-const expectedReportText = JSON.stringify(report);
+let expectedReportText = JSON.stringify(report);
 let reportText = expectedReportText;
+let stagedSourceId, unredactedPiBody;
 const changedLine = "return total > 100;";
 const root = mkdtempSync(join(tmpdir(), "autoreview-engine-"));
 const repo = join(root, "repo");
@@ -122,6 +125,22 @@ async function configureFixture() {
       }
       requests++;
       const input = JSON.stringify(body.messages ?? body.input);
+      if (stagedFixture) {
+        const prompt = body.messages.filter(m => m.role === "user")
+          .flatMap(m => typeof m.content === "string" ? [m.content] : m.content.map(part => part.text ?? "")).join("\n");
+        // The tagged and native prompts use JSON and text forms of the same frozen record.
+        const recordId = prompt.match(/record_id=([a-f0-9]{64})|"record_id":\s*"([a-f0-9]{64})"/);
+        assert.ok(recordId && prompt.includes(stagedSourceId), "provider lost the staged source identity");
+        assert.ok(prompt.includes(changedLine) && prompt.includes("return total >= 100;"));
+        assert.ok(!JSON.stringify(body).includes("personal-review-guide-sentinel"));
+        const attribution = {target:"index", record_id:recordId[1] ?? recordId[2], source_id:stagedSourceId,
+          side:"present", column:3, excerpt:changedLine};
+        if (report.findings[0].source_attribution) assert.deepEqual(report.findings[0].source_attribution, attribution);
+        report.findings[0].source_attribution = attribution;
+        expectedReportText = JSON.stringify(report);
+        reportText = expectedReportText;
+      }
+      if (unredactedPiBody) reportText = expectedReportText.replace("[REDACTED] and [REDACTED]",unredactedPiBody);
       if (viaProxy) assert.ok(!input.includes("fixture-proxy-token"), "proxy credentials reached the review prompt");
       delivered ||= input.includes(changedLine);
       if (largeInstruction) assert.ok(input.includes(largeInstruction), "provider lost part of the large prompt file");
@@ -226,12 +245,14 @@ async function configureFixture() {
   if (engine === "pi") {
     const dir = join(home, "pi");
     mkdirSync(dir, {mode:0o700});
+    if (stagedFixture) writeFileSync(join(dir,"AGENTS.md"),"personal-review-guide-sentinel\n");
     Object.assign(env, {PI_CODING_AGENT_DIR:dir, PI_OFFLINE:"1", PI_SKIP_VERSION_CHECK:"1",
       AUTOREVIEW_PROVIDER_ENV_ALLOW:"FIXTURE_PROVIDER_API_KEY",FIXTURE_PROVIDER_API_KEY:"fixture"});
     writeFileSync(join(dir,"models.json"), JSON.stringify({providers:{fixture:{...provider,apiKey:"FIXTURE_PROVIDER_API_KEY"}}}));
     return ["--model","fixture/reviewer"];
   }
   if (engine === "claude") {
+    if (stagedFixture) writeFileSync(join(home,"CLAUDE.md"),"personal-review-guide-sentinel\n");
     Object.assign(env, {ANTHROPIC_BASE_URL:url, ANTHROPIC_API_KEY:"fixture",
       CLAUDE_CONFIG_DIR:home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1"});
     return ["--model","claude-sonnet-4-6"];
@@ -385,12 +406,20 @@ try {
   writeFileSync(filename,source);
   git("add","--","discount.js"); git("commit","-qm","inclusive discount threshold");
   writeFileSync(filename,source.replace("return total >= 100;",changedLine));
-  git("commit","-qam","change discount calculation");
+  let frozenIndex;
+  if (stagedFixture) {
+    git("add","--","discount.js");
+    const [mode,oid] = git("ls-files","--stage","--","discount.js").toString().split(" ");
+    stagedSourceId = `git:${oid}:${mode}`;
+    frozenIndex = readFileSync(join(repo,".git","index"));
+    writeFileSync(filename,source);
+    writeFileSync(join(root,"AGENTS.md"),"personal-review-guide-sentinel\n");
+  } else git("commit","-qam","change discount calculation");
   const extra = fixture ? await configureFixture() : values.model ? ["--model",values.model] : [];
   const statusPath = join(root,"status.json"), reportPath = join(root,"report.json"), marker = join(root,"native-decoded");
   const humanPath=join(root,"review.txt");
   const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
-  const args = ["-I","-B","-c",bridge,helper,native,marker,fixture?"loopback":"configured","--mode","commit","--engine",engine,
+  const args = ["-I","-B","-c",bridge,helper,native,marker,fixture?"loopback":"configured","--mode",stagedFixture?"local":"commit","--engine",engine,
     "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
     "--output",humanPath,"--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
@@ -472,8 +501,7 @@ try {
         directEnv.GEMINI_API_KEY = "synthetic-stream-credential";
         directEnv.QUALIFICATION_ACCESS_TOKEN = "synthetic-stream-credential-extra";
         directEnv.AUTOREVIEW_PROVIDER_ENV_ALLOW += ",QUALIFICATION_ACCESS_TOKEN";
-        reportText = expectedReportText.replace("[REDACTED] and [REDACTED]",
-          directEnv.GEMINI_API_KEY + " and " + directEnv.QUALIFICATION_ACCESS_TOKEN);
+        unredactedPiBody = directEnv.GEMINI_API_KEY + " and " + directEnv.QUALIFICATION_ACCESS_TOKEN;
       }
       const direct = spawn(native,args.slice(args.indexOf("--mode")),
         {cwd:repo,env:{...directEnv,PATH:path},stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
@@ -505,6 +533,12 @@ try {
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
+      if (stagedFixture) {
+        assert.equal(actual.findings[0].source_attribution.source_id,stagedSourceId);
+        assert.equal(actual.findings[0].source_attribution.target,"index");
+        assert.equal(readFileSync(filename,"utf8"),source);
+        assert.deepEqual(readFileSync(join(repo,".git","index")),frozenIndex);
+      }
       if (explicitTrust && engine === "pi") {
         // Only the CA location changes between the positive, negative and
         // restored Pi runs. Pi itself must contact the endpoint in all three.
@@ -533,7 +567,7 @@ try {
         assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
       }
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
-        streamed:!!values.stream,authenticated_proxy:viaProxy,external_ca:explicitTrust,
+        streamed:!!values.stream,staged_source:stagedFixture,authenticated_proxy:viaProxy,external_ca:explicitTrust,
         requests:requests-start,location:"discount.js:3"}));
     }
     console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
