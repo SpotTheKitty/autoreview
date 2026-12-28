@@ -1828,13 +1828,24 @@ mod tests {
         for stage in ["index", "working"] {
             let body = format!("{stage} {}\n", "x".repeat(490));
             let mut out = BufWriter::new(fs::OpenOptions::new().append(true).open(&path).unwrap());
-            for _ in 0..(limit / 2 + limit / 16) / body.len() {
+            let rows = (limit / 2 + limit / 16) / body.len();
+            for _ in 0..rows {
                 out.write_all(body.as_bytes()).unwrap();
             }
             out.flush().unwrap();
-            if stage == "index" {
+            // Git for Windows can see stale file metadata while a writer is open.
+            drop(out);
+            let args = if stage == "index" {
                 git(root, &["add", "--", "mixed.txt"]);
-            }
+                &["diff", "--cached", "--numstat", "--", "mixed.txt"][..]
+            } else {
+                &["diff", "--numstat", "--", "mixed.txt"][..]
+            };
+            assert_eq!(
+                repo.read(args, 128).unwrap(),
+                format!("{rows}\t0\tmixed.txt\n").as_bytes(),
+                "Git did not observe the expected {stage} rows"
+            );
         }
         let private = local_git(&repo, &head, true, repo.projected_autocrlf().unwrap())
             .unwrap()
@@ -1846,17 +1857,22 @@ mod tests {
             max_prompt_bytes: limit,
             total_prompt_bytes: usize::MAX,
         };
-        let err = store
-            .tracked(
-                &repo,
-                &format!("--git-dir={}", private.path().display()),
-                &head,
-                &BTreeSet::new(),
-                &mut BTreeSet::new(),
-                limit,
-            )
-            .err()
-            .unwrap();
+        let err = match store.tracked(
+            &repo,
+            &format!("--git-dir={}", private.path().display()),
+            &head,
+            &BTreeSet::new(),
+            &mut BTreeSet::new(),
+            limit,
+        ) {
+            Ok((index, working)) => panic!(
+                "admitted over-budget mixed evidence: index {:?}, working {:?}, spooled {} bytes",
+                index.keys(),
+                working.keys(),
+                store.spool.len()
+            ),
+            Err(err) => err,
+        };
         assert_eq!(err.to_string(), mixed::capacity().to_string());
         assert_eq!(store.remaining, limit);
         assert_eq!(store.spool.reader().unwrap().metadata().unwrap().len(), 0);
