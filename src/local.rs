@@ -761,6 +761,7 @@ fn local_git(
         "core.eol",
         "core.ignorecase",
         "core.precomposeunicode",
+        "core.quotepath",
         "core.symlinks",
         "core.sparsecheckout",
         "core.sparsecheckoutcone",

@@ -12,7 +12,7 @@
 
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 
-* Local reviews honor per-driver Git diff algorithms and configured patch prefixes. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.
+* Local reviews honor per-driver Git diff algorithms, configured patch prefixes and `core.quotePath` for non-ASCII filenames. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.
 
 * Identify OpenClaw cleanup failures on stderr and preserve the previous review report.
 

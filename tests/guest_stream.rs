@@ -180,6 +180,37 @@ fn reviews_an_explicit_non_main_branch_base() {
 }
 
 #[test]
+fn local_patch_honors_repository_path_quoting() {
+    let root = fixture();
+    let file = root.path().join("repo/☃.js");
+    fs::write(&file, "export default 1;\n").unwrap();
+    git(root.path(), &["add", "--", "☃.js"]);
+    git(root.path(), &["commit", "-qm", "Track Unicode filename"]);
+    fs::write(file, "export default 2;\n").unwrap();
+
+    for (setting, header) in [
+        ("false", "diff --git a/☃.js b/☃.js"),
+        (
+            "true",
+            r#"diff --git "a/\342\230\203.js" "b/\342\230\203.js""#,
+        ),
+    ] {
+        git(root.path(), &["config", "core.quotePath", setting]);
+        let mut guest = Guest::start(root.path(), &["--mode", "local"]);
+        let pass = guest.pass(1);
+        assert!(
+            pass["prompt"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == header)
+        );
+        guest.send(&response(&pass, "selected", CLEAN));
+        assert_eq!(guest.finish(0)["status"]["report_produced"], true);
+    }
+}
+
+#[test]
 fn reviews_the_staged_defect_after_the_working_file_is_fixed() {
     let root = fixture();
     let file = root.path().join("repo/discount.js");
