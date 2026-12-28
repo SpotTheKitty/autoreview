@@ -26,7 +26,7 @@ Homebrew still installs the v0.12.0 Python release. The native repository has no
 
 | Open release gate | Evidence required to close it |
 | --- | --- |
-| Drop-in behavior | Match the released target selection and explicit local review for nested Git line-ending settings on all six runners. Stream staged, unstaged and split queues beyond 64 MiB, including one ordinary file larger than 64 MiB. Preserve the existing bound on mixed-source capture and verify complete delivery through multiple model passes. Repeat the macOS ARM64 model-selection comparison on the five other native targets. [Nested checkout cases](#nested-checkout-selection) · [Compatibility and test gates](#test-and-migration-gates) |
+| Drop-in behavior | Qualify nested Git line-ending settings and large ordinary tracked patches on the integrated source. Make large mixed-source admission follow the released prompt and pass budgets while bounding live memory. Complete six-platform model-selection and core review qualification. [Nested checkout cases](#nested-checkout-selection) · [Large tracked patches](#large-tracked-patches) |
 | Saved Codex login | Keep the saved identity and managed policy while excluding personal profile instructions on every turn. Run the six native credential tests together on the candidate revision. [Upstream dependency](https://github.com/openai/codex/issues/55157) |
 | Gateway integration | Obtain SDK and security owner approval for protected-skill verification and settle how to recover an older redirected capture whose ownership cannot be verified. The dependent transport, worker and capture changes passed together on Windows 11 ARM64 and await landing. [Protected-skill PR](https://github.com/openclaw/openclaw/pull/233806) |
 | Hosted reviewers and release channels | Qualify the advertised reviewer accounts and the native Windows 11 x64 client. The repository runner inventory returned zero enrolled runners on December 28. Enroll the required Windows 11 x64 client, bind a signed tag to green candidate CI, verify the signed manifest, then verify fresh installs from each public channel and the Homebrew upgrade. [Release sequence](#release-order-and-recovery) |
@@ -190,9 +190,15 @@ On macOS with Git 2.56, a disposable system config enabled `core.autocrlf`. The 
 
 When the external config file was absent, the two executables agreed in both automatic cases. Explicit `--mode local --base HEAD` refused unbundled child contents for all four configurations. Every invocation exited 1. Qualification must compare the selected mode and terminal diagnostic as well as the exit code.
 
+At `d109ba9`, the two executables agreed on macOS ARM64 in 48 public CLI invocations. Eight combinations covered parent and child Git settings, an absent or empty config file, an explicitly empty override and an empty XDG setting. Each launcher exercised automatic selection, explicit review with an untracked child, and explicit review after removing that child. The portable qualifier checks the actual working and index bytes before comparing outcomes. [Portable fixture](scripts/fixtures/gitlink-line-endings.mjs)
+
 ### Large tracked patches
 
 At `f989a55`, the released helper accepted nine local dry runs with 128 tracked files. Rust accepted staged, unstaged and split queues at 67,026,301 unified patch bytes and rejected all three at 67,157,365 bytes. All 18 invocations preserved the index, working tree and previous outputs and made zero provider requests. A single tracked file also crossed the limit with ordinary 1,024-byte source lines. Verify both shapes. For ordinary files, count the bytes and line witnesses delivered across model passes. For a file with edits in both the index and working tree, apply its capture limit before writing oversized patches to temporary storage, and verify its source IDs when the review is admitted.
+
+On Linux x64, `83a5296` and v0.12.0 passed all 26 ordinary-file dry runs. With an 8 MiB prompt budget, Rust delivered all 65,536 added lines of a 67,175,005-byte single-file patch in nine loopback model passes and published `scoped-clean`. The sampled Rust process high-water mark was 15,880 KiB. In a disjoint queue with a small mixed edit, the two executables returned the same record ID, both source IDs and both attributed findings.
+
+One mixed file exposed a separate release gap. Its working version occupied 67,109,920 bytes. With up to 512 passes, v0.12.0 refused a 512,000-byte prompt budget and accepted a 268,435,456-byte budget. Rust refused both during capture. All four dry runs preserved the source and three prior outputs. The interim native guard rejected the oversized pair before writing any mixed patch bytes to its patch spool. Replace the fixed mixed-evidence ceiling with bounded streaming that preserves the released source IDs, removal records and mandatory per-pass context.
 
 ## Implementation boundaries
 

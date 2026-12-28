@@ -14,7 +14,7 @@
 
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 
-* Automatic target selection honors Git’s submodule ignore settings. A hidden nested change can leave a feature branch eligible for review. Explicit local reviews reject staged and tracked child edits and honor the child’s `status.showUntrackedFiles` setting for untracked files.
+* Automatic target selection honors Git’s submodule ignore settings. A hidden nested change can leave a feature branch eligible for review. Explicit local reviews reject staged and tracked child edits and honor the child’s `status.showUntrackedFiles` setting for untracked files. Auto selection and explicit local reviews apply the same line-ending rules as the released helper when a submodule has a different checkout setting.
 
 * Local reviews honor per-driver Git diff algorithms, configured patch prefixes and `core.quotePath` for non-ASCII filenames. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.
 
