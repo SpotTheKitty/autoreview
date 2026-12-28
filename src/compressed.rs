@@ -275,6 +275,7 @@ impl Budget {
             evidence.append(&summary)?;
         }
         span.repeated_suffix = Some(evidence.len());
+        evidence.append("Cite original gzip path, decoded line (1 for compression only), null source_attribution. Blob IDs prove provenance, not syntax, execution or generator correctness.\n")?;
         evidence.append(&provenance)?;
         op.remaining()?;
         Ok(())
