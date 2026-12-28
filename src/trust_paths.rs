@@ -60,10 +60,7 @@ fn normalize(repo: &Path, key: &str, value: &OsStr) -> Option<OsString> {
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(_) => return None,
             }
             Some(dir)
@@ -96,8 +93,8 @@ fn resolve(path: &Path, links_left: usize, excluded: Option<&Path>) -> Option<Pa
     {
         return Some(resolved);
     }
-    // Keep a missing external bundle's resolved name so the CLI can report it.
-    // Follow existing links before interpreting "..", including dangling links.
+    // The released helper uses Path.resolve(strict=False). Keep missing tails
+    // and apply ".." after resolving each link, even after a missing component.
     let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
@@ -141,6 +138,15 @@ mod tests {
         fs::create_dir(&repo).unwrap();
         let cert = base.join("roots.pem");
         fs::write(&cert, b"fixture").unwrap();
+        assert_eq!(
+            normalize(
+                &repo,
+                "SSL_CERT_FILE",
+                base.join("missing/../roots.pem").as_os_str()
+            )
+            .as_deref(),
+            Some(cert.as_os_str())
+        );
         for key in COMMON
             .into_iter()
             .chain([CODEX])
