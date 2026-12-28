@@ -134,18 +134,34 @@ jobs:
       - name: Exercise installed Pi and Claude Code with loopback providers
         shell: bash
         env:
+          OVERLAP_INTEL_CHECKS: ${{ matrix.os == 'macos-15-intel' }}
           AUTOREVIEW_QUALIFICATION_CACHE: ${{ runner.temp }}/autoreview-reviewer-archives
         run: |
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
           helper=target/qualification-current/skills/autoreview/scripts/autoreview
-          node scripts/check-engine-package.mjs pi "$helper" "$native"
           mkdir target/qualification-installed
           claude=target/qualification-installed/claude
           if [[ "$RUNNER_OS" == Windows ]]; then claude+=.exe; fi
-          node scripts/check-engine-package.mjs claude "$helper" "$native" "$claude"
+          pi_check=(node scripts/check-engine-package.mjs pi "$helper" "$native")
+          claude_check=(node scripts/check-engine-package.mjs claude "$helper" "$native" "$claude")
+          if [[ "$OVERLAP_INTEL_CHECKS" == true ]]; then
+            # Each package owns its extraction and provider. Only Claude retains
+            # a binary for the later operator check. Join Pi even on sibling failure.
+            "${pi_check[@]}" &
+            pi_pid=$!
+            pi_exit=0 claude_exit=0 config_exit=0
+            "${claude_check[@]}" || claude_exit=$?
+            node scripts/check-openclaw-contract.mjs "$native" || config_exit=$?
+            wait "$pi_pid" || pi_exit=$?
+            echo "Early reviewer qualification: pi=$pi_exit claude=$claude_exit config=$config_exit"
+            (( pi_exit == 0 && claude_exit == 0 && config_exit == 0 ))
+          else
+            "${pi_check[@]}"
+            "${claude_check[@]}"
+          fi
       - name: Exercise native OpenClaw configuration and failure contracts
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.os != 'macos-15-intel'
         run: node scripts/check-openclaw-contract.mjs target/release/autoreview
       - name: Select the OpenClaw package runtime
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
