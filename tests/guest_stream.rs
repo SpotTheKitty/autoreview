@@ -189,6 +189,7 @@ fn reviews_the_staged_defect_after_the_working_file_is_fixed() {
     let mut guest = Guest::start(root.path(), &["--mode", "local", "--max-priority", "P3"]);
     let pass = guest.pass(1);
     let prompt = pass["prompt"].as_str().unwrap();
+    assert!(prompt.contains("1 staged, 1 unstaged, 0 untracked"));
     assert!(prompt.contains("+  return total > 100;"));
     let id = |prefix| {
         prompt

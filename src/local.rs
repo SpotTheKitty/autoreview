@@ -1032,6 +1032,13 @@ fn render_order<'a>(
     units
 }
 
+#[derive(PartialEq, Eq)]
+pub struct ChangeCounts {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+}
+
 pub fn capture(
     repo: &Repository,
     base: String,
@@ -1282,6 +1289,11 @@ pub fn capture(
         files.push(span);
     }
     Ok(Candidate {
+        local_counts: Some(ChangeCounts {
+            staged: staged.len(),
+            unstaged: unstaged.len(),
+            untracked: untracked.len(),
+        }),
         gitlink_manifest: None,
         single_line_paths,
         images: Default::default(),

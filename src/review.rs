@@ -564,6 +564,7 @@ fn check_source(
                 now.evidence.digest() == *evidence_hash
                     && now.paths == candidate.paths
                     && now.omitted == candidate.omitted
+                    && now.local_counts == candidate.local_counts
                     && now.mixed == candidate.mixed
             }))
         || initial.is_some_and(|snapshot| {
@@ -817,12 +818,12 @@ pub(crate) fn run_with_repository(
     } else {
         None
     };
-    let scope = match opt.mode.as_str() {
-        "local" => format!(
-            "base {} -> index -> working tree, including untracked sources. Review each transition independently. A staged defect corrected only in the working tree is actionable and INDEX-only. For a mixed path provide source_attribution with the stated record_id, target index or working_tree, source_id, side present or removed, one-based Unicode column and exact single-line excerpt. Removed anchors must identify a genuinely removed line in the earlier source",
-            candidate.commit
+    let scope = match (&candidate.local_counts, opt.mode.as_str()) {
+        (Some(counts), _) => format!(
+            "base {} to index to working tree. Selected paths across all passes: {} staged, {} unstaged, {} untracked. Assess the transitions supplied in this pass. A staged defect corrected only in the working tree is actionable and INDEX-only. For a mixed path provide source_attribution with the stated record_id, target index or working_tree, source_id, side present or removed, one-based Unicode column and exact single-line excerpt. Removed anchors must identify a genuinely removed line in the earlier source",
+            candidate.commit, counts.staged, counts.unstaged, counts.untracked
         ),
-        "branch" => format!(
+        (None, "branch") => format!(
             "merge base {} to branch HEAD {}",
             candidate.parent.as_deref().unwrap(),
             candidate.commit

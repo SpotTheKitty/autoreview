@@ -245,6 +245,7 @@ enum WorkingSource {
 pub struct Candidate {
     pub commit: String,
     pub parent: Option<String>,
+    pub local_counts: Option<crate::local::ChangeCounts>,
     pub paths: BTreeSet<String>,
     pub omitted: (usize, usize),
     pub evidence: Spool,
@@ -1376,6 +1377,7 @@ impl Repository {
         Ok(Candidate {
             commit,
             parent,
+            local_counts: None,
             paths,
             omitted: (omitted, 0),
             evidence,

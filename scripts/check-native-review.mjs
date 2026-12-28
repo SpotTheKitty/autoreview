@@ -218,6 +218,7 @@ const server=createServer(async(req,res)=>{
       report = {...bad, findings:[{...finding,code_location:{file_path:"large.js",line:253}}]};
     }
     if (kind.startsWith("filter-unused ")) {
+      assert.ok(input.includes("0 staged, 1 unstaged, 1 untracked"));
       assert.ok(input.includes(kind.slice("filter-unused ".length)), "local patch header differs from the released helper");
       assert.ok(input.includes("@@ -3 +3 @@"), "local capture lost configured zero-context hunks");
       assert.ok(input.includes("selected-by-home-config"));
