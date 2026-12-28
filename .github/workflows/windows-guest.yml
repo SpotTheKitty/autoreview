@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry]
+        options: [command, duplex, protected-skill, components, components-c, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry]
 
 permissions:
   contents: read
@@ -28,6 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && '938608ed81cff1ccb916e50ce3e723b2deb8fb1e') ||
+                (inputs.suite == 'capture-holder' && '252a28f40b9b4c39f20dbae8b7db7f2562e8f64a') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
@@ -83,6 +84,49 @@ jobs:
       - name: Install frozen Gateway dependencies
         if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
         run: pnpm install --frozen-lockfile
+      - name: Measure native Windows capture holder
+        if: inputs.suite == 'capture-holder'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or
+              $cpus.Count -eq 0 -or @($cpus | Where-Object { $_ -ne 12 }).Count -gt 0 -or
+              (node -p process.arch) -cne 'arm64' -or (node --version) -cne 'v24.24.0') {
+            throw 'Native Windows 11 ARM64 and pinned ARM64 Node are required.'
+          }
+          $holderReport = Join-Path $env:RUNNER_TEMP 'agent-exec-capture-holder-diagnostic.log'
+          if (Test-Path -LiteralPath $holderReport) { throw 'Holder control report must be fresh.' }
+          node --disable-warning=ExperimentalWarning --import ./scripts/tsx.mjs scripts/test-agent-exec-capture-holder.mts |
+            Tee-Object -FilePath $holderReport
+          if ($LASTEXITCODE -ne 0) { throw 'The native capture-holder control failed.' }
+          if ((Get-Item -LiteralPath $holderReport).Length -gt 16KB) { throw 'Unexpectedly large holder control report.' }
+          $holderLines = @(Get-Content -LiteralPath $holderReport)
+          if ($holderLines.Count -ne 1 -or $holderLines[0] -cnotmatch '^\[agent-exec-capture-holder-control\] (\{.*\})$') {
+            throw 'Expected exactly one capture-holder control receipt.'
+          }
+          $holderControl = $Matches[1] | ConvertFrom-Json
+          $holderCountNames = @('worker', 'broker', 'unknown', 'localReferences', 'loaded', 'brokerRetained',
+            'processBorrowers', 'operationBorrowers', 'otherBorrowers')
+          if ($holderControl.status -cne 'complete' -or $holderControl.generation -cne 'absent' -or
+              $holderControl.busy -cnotin @('EBUSY', 'EPERM', 'EACCES') -or
+              $holderControl.holder.status -cne 'leaf-listed' -or $holderControl.holder.leaf -cne 'database' -or
+              $holderControl.holder.stage -cne 'complete' -or $holderControl.holder.reason -cne 'none' -or
+              $holderControl.holder.peer -cne 'present' -or
+              $holderControl.holder.syscall -cne 'unlink' -or $holderControl.holder.worker -ne 1 -or
+              $holderControl.holder.localReferences -ne 1) {
+            throw 'The native control did not identify and release its actual capture holder.'
+          }
+          foreach ($name in $holderCountNames) {
+            $count = $holderControl.holder.$name
+            if (($count -isnot [int] -and $count -isnot [long]) -or $count -lt 0 -or $count -gt 9999) {
+              throw 'Invalid capture-holder control count.'
+            }
+          }
+          "Verified the exact native capture holder and release on $(git rev-parse HEAD). This control does not qualify the CLI case." >> $env:GITHUB_STEP_SUMMARY
       - name: Measure native Windows Gateway inventory
         if: inputs.suite == 'gateway-inventory'
         timeout-minutes: 3
@@ -169,7 +213,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
-        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
+        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -239,7 +283,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
