@@ -1,12 +1,15 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
 mod index;
+mod patch;
 mod sparse;
 
 use crate::commit::{Candidate, Repository, oid_ok, verify_object};
+use crate::spool::Spool;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -89,7 +92,7 @@ impl Record {
         path: &str,
         base: &str,
         c: &Change,
-        patch: &str,
+        patches: (&str, &str),
         working: Version,
         limit: usize,
     ) -> io::Result<Self> {
@@ -105,16 +108,17 @@ impl Record {
             Version::blob(repo, &c.old_mode, &c.before, limit)?
         };
         let index = Version::blob(repo, &c.new_mode, &c.after, limit)?;
-        let index_removed = removed_lines(&c.patch, &before)?;
-        let working_removed = removed_lines(patch, &index)?;
+        let (staged_patch, working_patch) = patches;
+        let index_removed = removed_lines(staged_patch, &before)?;
+        let working_removed = removed_lines(working_patch, &index)?;
         let fields = [
             path,
             base,
             &before.id,
             &index.id,
             &working.id,
-            &c.patch,
-            patch,
+            staged_patch,
+            working_patch,
         ];
         // The released helper hashes Python's ensure_ascii JSON array,
         // including comma-space delimiters and the complete Git patch units.
@@ -188,6 +192,8 @@ fn removed_lines(patch: &str, source: &Version) -> io::Result<BTreeMap<u64, Stri
     Ok(removed)
 }
 
+type Changes = BTreeMap<String, Change>;
+
 struct Change {
     position: usize,
     binary_deletion: bool,
@@ -195,7 +201,12 @@ struct Change {
     new_mode: String,
     before: String,
     after: String,
-    patch: String,
+    patch: Patch,
+}
+
+enum Patch {
+    Spooled(Range<usize>),
+    Bounded(String),
 }
 
 impl Change {
@@ -208,12 +219,44 @@ impl Change {
                 .into_iter()
                 .all(|m| matches!(m.as_str(), "000000" | "160000"))
     }
+    fn bounded_text(&self) -> io::Result<&str> {
+        match &self.patch {
+            Patch::Bounded(body) => Ok(body),
+            Patch::Spooled(_) => Err(io::Error::other("missing bounded local source patch")),
+        }
+    }
+
+    fn append_patch(&self, patches: &Spool, target: &mut Spool) -> io::Result<()> {
+        let range = match &self.patch {
+            Patch::Bounded(body) => return target.append(body),
+            Patch::Spooled(range) => range,
+        };
+        let mut source = patches.reader()?;
+        source.seek(io::SeekFrom::Start(range.start as u64))?;
+        let count = target.append_text(
+            crate::spool::TextKind::Source,
+            source.take(range.len() as u64),
+            |_| {},
+        )?;
+        if count != range.len() {
+            return Err(io::Error::other("incomplete frozen local patch"));
+        }
+        Ok(())
+    }
+
+    fn ordinary_text(&self) -> bool {
+        !self.binary_deletion
+            && [&self.old_mode, &self.new_mode]
+                .into_iter()
+                .all(|mode| matches!(mode.as_str(), "100644" | "100755" | "000000"))
+    }
+
     fn bind_working_pin(&mut self) -> io::Result<()> {
         if self.new_mode != "160000" {
             return Ok(());
         }
-        let mut pins = self
-            .patch
+        let patch = self.bounded_text()?;
+        let mut pins = patch
             .lines()
             .filter_map(|line| line.strip_prefix("+Subproject commit "))
             .filter(|p| oid_ok(p));
@@ -262,20 +305,39 @@ impl Change {
     }
 }
 
-fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<String, Change>> {
-    let mut result = BTreeMap::new();
-    if raw.is_empty() {
-        return Ok(result);
-    }
+struct QueueEntry {
+    path: String,
+    sensitive: bool,
+    type_change: bool,
+    change: Change,
+}
+
+fn queue_header(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<QueueEntry>> {
+    let mut result = Vec::new();
     let bad = || io::Error::other("cannot bind complete local Git patches");
-    let s = std::str::from_utf8(raw).map_err(io::Error::other)?;
-    let (header, patch) = s.split_once("\0\0").ok_or_else(bad)?;
-    if patch
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-    {
-        return Err(io::Error::other("local patch outside UTF-8 text admission"));
+    // Git emits all NUL-terminated raw/numstat fields before the first patch.
+    // Keep metadata bounded independently of the spooled per-file patch bodies.
+    let mut metadata = Vec::new();
+    loop {
+        let read = (&mut *input)
+            .take((limit - metadata.len()) as u64 + 1)
+            .read_until(0, &mut metadata)?;
+        if metadata.len() > limit {
+            return Err(io::Error::other(
+                "Git output exceeds the native metadata limit",
+            ));
+        }
+        if read == 0 && metadata.is_empty() {
+            return Ok(result);
+        }
+        if read == 0 || metadata.last() != Some(&0) {
+            return Err(bad());
+        }
+        if metadata.ends_with(b"\0\0") {
+            break;
+        }
     }
+    let header = std::str::from_utf8(&metadata[..metadata.len() - 2]).map_err(io::Error::other)?;
     let mut fields = header.split('\0').peekable();
     let mut queue = Vec::new();
     while fields.peek().is_some_and(|s| s.starts_with(':')) {
@@ -317,11 +379,10 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
                 new_mode: new.to_string(),
                 before: before.to_string(),
                 after: after.to_string(),
-                patch: String::new(),
+                patch: Patch::Spooled(0..0),
             },
         ));
     }
-    let mut offset = 0;
     for (path, sensitive, kind, mut change) in queue {
         let stats: Vec<_> = fields.next().ok_or_else(bad)?.splitn(3, '\t').collect();
         let deletion = kind == "D"
@@ -337,40 +398,145 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
         {
             return Err(bad());
         }
-        let start = offset;
-        // Raw -z and numstat bind the name and order. A type change emits a
-        // deletion and addition. Git prefixes hunk content, keeping headers distinct.
-        for _ in 0..if kind == "T" { 2 } else { 1 } {
-            let rest = &patch[offset..];
-            if !rest.starts_with("diff --git ") {
-                return Err(bad());
-            }
-            offset += rest.find("\ndiff --git ").map_or(rest.len(), |i| i + 1);
-        }
-        if sensitive {
-            omitted.insert(path.to_owned());
-        } else {
-            change.patch = patch[start..offset].to_owned();
-            change.binary_deletion = deletion && stats[..2] == ["-", "-"];
-            if change.binary_deletion
-                && change
-                    .patch
-                    .lines()
-                    .any(|row| row.starts_with("@@ ") || row == "GIT binary patch")
-            {
-                return Err(io::Error::other(
-                    "binary deletion must contain only Git metadata",
-                ));
-            }
-            if result.insert(path.to_owned(), change).is_some() {
-                return Err(bad());
-            }
-        }
+        change.binary_deletion = deletion && stats[..2] == ["-", "-"];
+        result.push(QueueEntry {
+            path: path.to_owned(),
+            sensitive,
+            type_change: kind == "T",
+            change,
+        });
     }
-    if offset != patch.len() || fields.next().is_some() {
+    if fields.next().is_some() {
         return Err(bad());
     }
     Ok(result)
+}
+
+struct PatchStore {
+    spool: Spool,
+    remaining: usize,
+}
+
+impl PatchStore {
+    fn tracked(
+        &mut self,
+        repo: &Repository,
+        dir: &str,
+        base: &str,
+        untracked: &BTreeSet<&str>,
+        omitted: &mut BTreeSet<String>,
+        limit: usize,
+    ) -> io::Result<(Changes, Changes)> {
+        let working_args = [
+            dir,
+            "--work-tree=.",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-color",
+            "--no-abbrev",
+            "--submodule=short",
+            "--ignore-submodules=dirty",
+            "--raw",
+            "--numstat",
+            "--patch",
+            "-z",
+        ];
+        let mut staged_args = working_args.to_vec();
+        staged_args.push("--cached");
+        if !base.starts_with("unborn:") {
+            staged_args.push(base);
+        }
+        // Keep each header paired with its producing Git pipe. Knowing both path
+        // queues before reading bodies admits large ordinary text without a second diff.
+        repo.stream(&staged_args, None, |input| {
+            let mut index_input = BufReader::new(input);
+            let index_entries = queue_header(&mut index_input, limit)?;
+            repo.stream(&working_args, None, |input| {
+                let mut working_input = BufReader::new(input);
+                let working_entries = queue_header(&mut working_input, limit)?;
+                let staged_names: BTreeSet<_> =
+                    index_entries.iter().map(|e| e.path.as_str()).collect();
+                let mixed = working_entries
+                    .iter()
+                    .map(|e| e.path.as_str())
+                    .chain(untracked.iter().copied())
+                    .filter(|p| staged_names.contains(p))
+                    .map(str::to_owned)
+                    .collect();
+                Ok((
+                    self.read(index_input, index_entries, &mixed, omitted, limit)?,
+                    self.read(working_input, working_entries, &mixed, omitted, limit)?,
+                ))
+            })
+        })
+    }
+
+    fn read(
+        &mut self,
+        input: impl BufRead,
+        entries: Vec<QueueEntry>,
+        mixed: &BTreeSet<String>,
+        omitted: &mut BTreeSet<String>,
+        limit: usize,
+    ) -> io::Result<Changes> {
+        let mut result = BTreeMap::new();
+        let mut units = patch::Units::new(input);
+        for QueueEntry {
+            path,
+            sensitive,
+            type_change,
+            mut change,
+        } in entries
+        {
+            units.begin(type_change)?;
+            if !sensitive && change.ordinary_text() && !mixed.contains(&path) {
+                let start = self.spool.len();
+                self.spool
+                    .append_text(crate::spool::TextKind::Source, &mut units, |_| {})?;
+                change.patch = Patch::Spooled(start..self.spool.len());
+            } else {
+                // Mixed patches are needed in memory to bind source identities. Charge
+                // both layers before rendering, so a rejected path never enters the spool.
+                let budget = if sensitive { limit } else { self.remaining };
+                let mut bytes = Vec::new();
+                (&mut units)
+                    .take(budget as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > budget {
+                    return Err(io::Error::other(
+                        "local candidate exceeds the native capture limit",
+                    ));
+                }
+                let patch = text(bytes)?;
+                if sensitive {
+                    omitted.insert(path);
+                    continue;
+                }
+                if change.binary_deletion
+                    && patch
+                        .lines()
+                        .any(|row| row.starts_with("@@ ") || row == "GIT binary patch")
+                {
+                    return Err(io::Error::other(
+                        "binary deletion must contain only Git metadata",
+                    ));
+                }
+                self.remaining -= patch.len();
+                change.patch = Patch::Bounded(patch);
+            }
+            if result.insert(path, change).is_some() {
+                return Err(io::Error::other("cannot bind complete local Git patches"));
+            }
+        }
+        if !units.finished()? {
+            return Err(io::Error::other("cannot bind complete local Git patches"));
+        }
+        Ok(result)
+    }
 }
 
 fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
@@ -1104,8 +1270,8 @@ enum Layer {
 
 fn render_order<'a>(
     paths: &'a BTreeSet<String>,
-    staged: &'a BTreeMap<String, Change>,
-    unstaged: &'a BTreeMap<String, Change>,
+    staged: &'a Changes,
+    unstaged: &'a Changes,
     untracked: &BTreeSet<&str>,
 ) -> Vec<(&'a String, Layer)> {
     // The release emits Git's staged queue, then its working queue, then
@@ -1175,35 +1341,24 @@ pub fn capture(
             }
         }
     }
-    let mut diff = |extra: &[&str]| {
-        let mut args = vec![
-            &dir[..],
-            "--work-tree=.",
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--no-color",
-            "--no-abbrev",
-            "--submodule=short",
-            "--ignore-submodules=dirty",
-            "--raw",
-            "--numstat",
-            "--patch",
-            "-z",
-        ];
-        args.extend_from_slice(extra);
-        changes(&repo.read(&args, limit)?, &mut omitted_tracked)
+    let extra = repo
+        .files(false, limit, Some(&tmp.path().join("index")))?
+        .paths;
+    let mut untracked: BTreeSet<_> = std::str::from_utf8(&extra)
+        .map_err(io::Error::other)?
+        .split_terminator('\0')
+        .collect();
+    let untracked_count = untracked.len();
+    untracked.retain(|path| {
+        !crate::path_policy::sensitive(path, false, true) && !repo.root.join(path).is_symlink()
+    });
+    let mut patches = PatchStore {
+        spool: Spool::new(&repo.root)?,
+        remaining: limit,
     };
+    let (staged, mut unstaged) =
+        patches.tracked(repo, &dir, &base, &untracked, &mut omitted_tracked, limit)?;
     let unborn = base.starts_with("unborn:");
-    let staged = if unborn {
-        diff(&["--cached"])?
-    } else {
-        diff(&["--cached", &base])?
-    };
-    let mut unstaged = diff(&[])?;
     for c in unstaged.values_mut() {
         c.bind_working_pin()?;
     }
@@ -1229,17 +1384,6 @@ pub fn capture(
         .then(|| Mappings::read(repo, Source::Index(&dir), Source::Working))
         .transpose()?;
 
-    let extra = repo
-        .files(false, limit, Some(&tmp.path().join("index")))?
-        .paths;
-    let mut untracked: BTreeSet<_> = std::str::from_utf8(&extra)
-        .map_err(io::Error::other)?
-        .split_terminator('\0')
-        .collect();
-    let untracked_count = untracked.len();
-    untracked.retain(|path| {
-        !crate::path_policy::sensitive(path, false, true) && !repo.root.join(path).is_symlink()
-    });
     let omitted = (omitted_tracked.len(), untracked_count - untracked.len());
     let paths: BTreeSet<_> = staged
         .keys()
@@ -1258,11 +1402,19 @@ pub fn capture(
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
     let mut single_line_paths = BTreeSet::new();
+    let mut bounded_bytes = 0;
     for (path, layer) in render_order(&paths, &staged, &unstaged, &untracked) {
         let mut span = crate::plan::FileSpan::new(path, evidence.len());
         let a = staged.get(path);
         let b = unstaged.get(path);
         let new = untracked.contains(path.as_str());
+        // Ordinary single-layer text lives in the spool. Mixed source versions,
+        // untracked text and special entries keep their aggregate admission budget.
+        let ordinary = a
+            .or(b)
+            .is_some_and(|change| matches!(change.patch, Patch::Spooled(_)));
+        let start = evidence.len();
+        let remaining = limit - bounded_bytes;
         if a.is_some_and(Change::pin_only) || b.is_some_and(Change::pin_only) {
             single_line_paths.insert(path.clone());
         }
@@ -1287,11 +1439,7 @@ pub fn capture(
         let fresh = if cached.is_none()
             && (new || (a.is_some() && b.is_some()) || a.is_some_and(|c| c.new_mode == "000000"))
         {
-            Some(Version::working(
-                repo,
-                path,
-                limit.saturating_sub(evidence.len()),
-            )?)
+            Some(Version::working(repo, path, remaining)?)
         } else {
             None
         };
@@ -1309,10 +1457,9 @@ pub fn capture(
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
             c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
-            evidence.append(&c.patch)?;
+            c.append_patch(&patches.spool, &mut evidence)?;
         }
-        let untracked_section;
-        let working_patch = if new {
+        let untracked_section = if new {
             let content = working
                 .as_ref()
                 .and_then(|v| v.body.as_deref())
@@ -1324,18 +1471,17 @@ pub fn capture(
                 .chain(content.is_empty().then_some(""));
             for (i, line) in lines.enumerate() {
                 write!(section, "\nsource-line {}: {}", i + 1, ascii_json(line)).unwrap();
-                if section.len() > limit.saturating_sub(evidence.len()) {
+                if section.len() > remaining.saturating_sub(evidence.len() - start) {
                     return Err(io::Error::other(
                         "untracked candidate exceeds the native capture limit",
                     ));
                 }
             }
-            untracked_section = section;
-            Some(untracked_section.as_str())
+            Some(section)
         } else {
-            b.map(|c| c.patch.as_str())
+            None
         };
-        if let Some(patch) = working_patch.filter(|_| layer != Layer::Index) {
+        if (new || b.is_some()) && layer != Layer::Index {
             span.section(
                 evidence.len(),
                 if new {
@@ -1355,23 +1501,33 @@ pub fn capture(
                     &mut evidence,
                 )?;
             }
-            evidence.append(patch)?;
+            if let Some(section) = &untracked_section {
+                evidence.append(section)?;
+            } else if let Some(change) = b {
+                change.append_patch(&patches.spool, &mut evidence)?;
+            }
         }
-        if let (Some(c), Some(patch)) = (a, working_patch) {
+        if let Some(c) = a.filter(|_| new || b.is_some()) {
             let record = match mixed.entry(path.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
                         return Err(io::Error::other("staged and unstaged queues disagree"));
                     }
+                    let working_patch = match &untracked_section {
+                        Some(section) => section.as_str(),
+                        None => b
+                            .ok_or_else(|| io::Error::other("missing mixed working patch"))?
+                            .bounded_text()?,
+                    };
                     entry.insert(Record::freeze(
                         repo,
                         path,
                         &base,
                         c,
-                        patch,
+                        (c.bounded_text()?, working_patch),
                         fresh.ok_or_else(|| io::Error::other("missing mixed working snapshot"))?,
-                        limit.saturating_sub(evidence.len()),
+                        remaining.saturating_sub(evidence.len() - start),
                     )?)
                 }
             };
@@ -1395,10 +1551,14 @@ pub fn capture(
                 serde_json::to_string(&record.working_removed)?
             ))?;
         }
-        if evidence.len() > limit {
-            return Err(io::Error::other(
-                "local candidate exceeds the native capture limit",
-            ));
+        let span_bytes = evidence.len() - start;
+        if !ordinary {
+            if span_bytes > remaining {
+                return Err(io::Error::other(
+                    "local candidate exceeds the native capture limit",
+                ));
+            }
+            bounded_bytes += span_bytes;
         }
         files.push(span);
     }
@@ -1444,6 +1604,115 @@ mod tests {
                 .status
                 .success()
         );
+    }
+
+    fn rejects_mixed_before_spooling(limit: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "--template="]);
+        let path = root.join("mixed.txt");
+        fs::write(&path, "base\n").unwrap();
+        git(root, &["add", "--", "mixed.txt"]);
+        git(root, &["commit", "-qm", "base"]);
+        let repo = Repository::open(root).unwrap();
+        let head = repo.pin("HEAD").unwrap();
+        for stage in ["index", "working"] {
+            let body = format!("{stage} {}\n", "x".repeat(490));
+            let mut out = BufWriter::new(fs::OpenOptions::new().append(true).open(&path).unwrap());
+            for _ in 0..(limit / 2 + limit / 16) / body.len() {
+                out.write_all(body.as_bytes()).unwrap();
+            }
+            out.flush().unwrap();
+            if stage == "index" {
+                git(root, &["add", "--", "mixed.txt"]);
+            }
+        }
+        let (private, _) = local_git(&repo, &head, true).unwrap();
+        let mut store = PatchStore {
+            spool: Spool::new(root).unwrap(),
+            remaining: limit,
+        };
+        let err = store
+            .tracked(
+                &repo,
+                &format!("--git-dir={}", private.path().display()),
+                &head,
+                &BTreeSet::new(),
+                &mut BTreeSet::new(),
+                limit,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "local candidate exceeds the native capture limit"
+        );
+        assert!(store.remaining < limit && store.remaining > 0);
+        assert_eq!(store.spool.reader().unwrap().metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn mixed_queues_share_a_budget_before_spooling() {
+        rejects_mixed_before_spooling(16 * 1024);
+    }
+
+    #[test]
+    #[ignore = "large Git fixture for local capture qualification"]
+    fn large_mixed_queues_are_rejected_before_spooling() {
+        rejects_mixed_before_spooling(crate::plan::CAPTURE_LIMIT);
+    }
+
+    #[test]
+    fn tracked_patches_stream_past_the_limit_while_mixed_snapshots_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "--template="]);
+        let paths = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for path in paths {
+            fs::write(root.join(path), "base\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let repo = Repository::open(root).unwrap();
+        let head = repo.pin("HEAD").unwrap();
+        for path in paths {
+            fs::write(
+                root.join(path),
+                format!(
+                    "base\n{path} {}\ndiff --git literal source payload 界",
+                    "x".repeat(3200)
+                ),
+            )
+            .unwrap();
+        }
+        for staged in [0, 2, 4] {
+            git(root, &["reset", "-q", "HEAD", "--", "."]);
+            for path in &paths[..staged] {
+                git(root, &["add", "--", path]);
+            }
+            let candidate = capture(&repo, head.clone(), false, 8192).unwrap();
+            assert!(candidate.evidence.len() > 8192);
+            let mut reader = candidate.evidence.reader().unwrap();
+            reader.rewind().unwrap();
+            let mut evidence = String::new();
+            reader.read_to_string(&mut evidence).unwrap();
+            assert_eq!(
+                evidence
+                    .matches("+diff --git literal source payload 界\n\\ No newline at end of file")
+                    .count(),
+                paths.len()
+            );
+            let mut rest = evidence.as_str();
+            for (file, path) in candidate.files.iter().zip(paths) {
+                assert_eq!(file.path, path);
+                rest = rest.split_once(&format!("+{path} ")).unwrap().1;
+            }
+            assert_eq!(candidate.files.len(), 4);
+        }
+        fs::write(root.join("a.txt"), "oversize\n".repeat(1200)).unwrap();
+        assert!(capture(&repo, head.clone(), false, 8192).is_err()); // mixed snapshots remain bounded
+        git(root, &["reset", "-q", "HEAD", "--", "."]);
+        assert!(capture(&repo, head, false, 8192).unwrap().evidence.len() > 8192);
     }
 
     #[test]
