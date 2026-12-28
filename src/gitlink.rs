@@ -20,13 +20,13 @@ struct Section {
 
 // Ask Git to parse the actual selected .gitmodules object. Includes and
 // repository-local URL overrides have no authority over the reviewed pin.
-fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Vec<u8>> {
+fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Option<Vec<u8>>> {
     let mut scratch = None;
     let selected = match source {
-        Source::Absent => return Ok(Vec::new()),
+        Source::Absent => return Ok(None),
         Source::Working => {
             let Some((file, meta)) = repo.open_working_file(".gitmodules")? else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             if meta.len() > CAPTURE_LIMIT as u64 {
                 return Err(io::Error::other(
@@ -70,7 +70,7 @@ fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Vec<u8>> {
             };
             let raw = repo.read(&args, 32768)?;
             if raw.is_empty() {
-                return Ok(Vec::new());
+                return Ok(None);
             }
             let fields: Vec<_> = std::str::from_utf8(&raw)
                 .map_err(io::Error::other)?
@@ -101,7 +101,7 @@ fn module_config(repo: &Repository, source: Source<'_>) -> io::Result<Vec<u8>> {
         CAPTURE_LIMIT,
     )?;
     drop(scratch);
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 fn sections<'a>(raw: &'a [u8], wanted: &str) -> io::Result<BTreeMap<&'a str, Section>> {
@@ -142,7 +142,7 @@ fn sections<'a>(raw: &'a [u8], wanted: &str) -> io::Result<BTreeMap<&'a str, Sec
 }
 
 fn urls(repo: &Repository, source: Source<'_>) -> io::Result<BTreeMap<String, String>> {
-    let raw = module_config(repo, source)?;
+    let raw = module_config(repo, source)?.unwrap_or_default();
     let mut result = BTreeMap::new();
     for Section { path, value } in sections(&raw, "url")?.into_values() {
         if let (Some(path), Some(url)) = (path, value)
@@ -177,6 +177,7 @@ impl Ignore {
 pub fn status_policies(
     repo: &Repository,
     links: &[String],
+    private_index: &str,
     configured: bool,
     nested_untracked: bool,
 ) -> io::Result<BTreeMap<String, Ignore>> {
@@ -220,7 +221,12 @@ pub fn status_policies(
         other => other,
     };
     let mut policies: BTreeMap<_, _> = links.iter().map(|path| (path.clone(), default)).collect();
-    let modules = module_config(repo, Source::Working)?;
+    // Git falls back to the index when sparse checkout omits .gitmodules.
+    // Staged changes already selected local review, so this index matches HEAD.
+    let modules = match module_config(repo, Source::Working)? {
+        Some(working) => working,
+        None => module_config(repo, Source::Index(private_index))?.unwrap_or_default(),
+    };
     let mut mapped = BTreeSet::new();
     for (name, section) in sections(&modules, "ignore")? {
         let Some(path) = section.path else { continue };

@@ -993,6 +993,7 @@ fn check_dirty(repo: &Repository, check: DirtyCheck) -> io::Result<bool> {
         crate::gitlink::status_policies(
             repo,
             &local.links,
+            &dir,
             local.has_ignore_config,
             matches!(check, DirtyCheck::Nested { untracked: true }),
         )?
@@ -1451,6 +1452,10 @@ mod tests {
             &["config", "--unset", "submodule.named.dependency.ignore"],
         );
         assert!(!selected());
+        git(root, &["sparse-checkout", "set", "--no-cone", "/dep"]);
+        assert!(!root.join(".gitmodules").exists());
+        fs::write(nested.join("tracked"), "sparse working change\n").unwrap();
+        assert!(!selected() && strict());
         ignores("none");
         assert!(selected());
     }
