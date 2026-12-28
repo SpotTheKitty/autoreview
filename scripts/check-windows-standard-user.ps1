@@ -40,11 +40,12 @@ $gatewayRevision = if ($SdkPathProbe) {
 } elseif ($RegistryCapture) {
     '2d4f0b31a0611b1cad9e67593824b4a0639ff942'
 } else {
-    '51b5aea6ab8740cca701894304f44a79f169e20e'
+    '9ab19dddc235fa656544e91ca7cfcfd150c2ff75'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
 $full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli -and !$RegistryCapture -and !$CompileProbe -and !$PrebuiltProbe
 $needsRust = $full -or $GitOnly -or $CompileProbe -or $PrebuiltProbe
+$usesPrebuilt = $full -or $PrebuiltProbe
 $suite = if ($PrebuiltProbe) { 'standard-user-prebuilt' } elseif ($CompileProbe) { 'standard-user-compile' } elseif ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } elseif ($RegistryCapture) { 'standard-user-registry' } else { 'standard-user' }
 $usedGuest = if ($full) { $guestRevision } else { $null }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
@@ -336,7 +337,7 @@ if ($Child) {
         $env:PATH = @(
             $bin,
             (Split-Path $Node), (Split-Path $Git)
-            if ($needsRust -and !$PrebuiltProbe) { Split-Path $Rustc }
+            if ($needsRust -and !$usesPrebuilt) { Split-Path $Rustc }
             $PSHOME,
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
@@ -490,7 +491,13 @@ process.stdout.write(ids.join(','));
             $env:OPENCLAW_TEST_RELEASE_CLI_PATH = Join-Path $source 'openclaw.mjs'
             $env:OPENCLAW_TEST_RELEASE_COMMIT = $gatewayRevision
         }
-        if ($needsRust) { & $Rustc -vV }
+        if ($full) {
+            if ([string]::IsNullOrEmpty($GitProbeReceipt)) { throw 'The Full prebuilt fixture receipt must be supplied.' }
+            $prebuilt = $GitProbeReceipt | ConvertFrom-Json
+            if ($prebuilt.executableSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid Full prebuilt fixture digest.' }
+            $env:OPENCLAW_E2E_MXC_GIT_PROBE = $GitProbeReceipt
+        }
+        if ($needsRust -and !$usesPrebuilt) { & $Rustc -vV }
         & $Git --version
         $report = Join-Path $root 'vitest.json'
         $log = Join-Path $root 'vitest.log'
@@ -562,6 +569,13 @@ process.stdout.write(ids.join(','));
         # additionally requires the positive same-owner branch and staged control.
         if ((Get-Item -LiteralPath $log).Length -gt 2MB) { throw 'Unexpectedly large test log.' }
         $text = Get-Content -Raw -LiteralPath $log
+        if ($full) {
+            $prebuiltRows = [regex]::Matches($text, '(?m)^\[mxc-git\] verified prebuilt fixture [^\r\n]*\r?$')
+            $prebuiltLine = "[mxc-git] verified prebuilt fixture target=aarch64-pc-windows-msvc sha256=$($prebuilt.executableSha256)"
+            if ($prebuiltRows.Count -ne 1 -or $prebuiltRows[0].Value.TrimEnd("`r") -cne $prebuiltLine) {
+                throw 'The Full Git case did not prove its exact prebuilt fixture.'
+            }
+        }
         $required = @(
             'host-source current-user', 'host-gitdir current-user',
             'guest-source current-user', 'guest-gitdir current-user', 'original-head 0 expected',
@@ -600,6 +614,7 @@ process.stdout.write(ids.join(','));
             passed = $expected.Count; skipped = 0; sameOwner = $true; stagedControl = $true
         }
         if ($full) {
+            $receipt['prebuiltGitSha256'] = $prebuilt.executableSha256
             foreach ($key in @('callerModel', 'allowed', 'denied', 'revoked', 'interrupted')) {
                 $receipt[$key] = $true
             }
@@ -653,7 +668,7 @@ try {
         }
         $SourceSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceArchive).Hash.ToLowerInvariant()
     }
-    if ($PrebuiltProbe) {
+    if ($usesPrebuilt) {
         . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
         $GitProbeReceipt = New-PrebuiltGitProbe $sourceArchive $Gateway $Rustc
         $builtProbe = $GitProbeReceipt | ConvertFrom-Json
@@ -712,8 +727,11 @@ try {
             foreach ($argument in @('-Rustc', $Rustc)) { $start.ArgumentList.Add($argument) }
         }
     }
+    if ($usesPrebuilt) {
+        foreach ($argument in @('-GitProbeReceipt', $GitProbeReceipt)) { $start.ArgumentList.Add($argument) }
+    }
     if ($PrebuiltProbe) {
-        foreach ($argument in @('-PrebuiltProbe', '-GitProbeReceipt', $GitProbeReceipt)) { $start.ArgumentList.Add($argument) }
+        $start.ArgumentList.Add('-PrebuiltProbe')
     } elseif ($CompileProbe) {
         $start.ArgumentList.Add('-CompileProbe')
     } elseif ($PublicCli) {
@@ -778,6 +796,9 @@ try {
     if ($PrebuiltProbe -and ($receipt.prebuilt -cne $true -or $receipt.hostOwner -cne $true -or
         $receipt.executableSha256 -cne ($GitProbeReceipt | ConvertFrom-Json).executableSha256)) {
         throw 'The prebuilt fixture control receipt is incomplete.'
+    }
+    if ($full -and $receipt.prebuiltGitSha256 -cne ($GitProbeReceipt | ConvertFrom-Json).executableSha256) {
+        throw 'The Full prebuilt fixture receipt is incomplete.'
     }
     if ($CompileProbe -and ($receipt.compiled -cne $true -or $receipt.hostOwner -cne $true)) {
         throw 'The compile-only control receipt is incomplete.'

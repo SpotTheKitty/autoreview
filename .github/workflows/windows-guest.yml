@@ -35,7 +35,7 @@ jobs:
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
                 (inputs.suite == 'standard-user-prebuilt' && '9ab19dddc235fa656544e91ca7cfcfd150c2ff75') ||
                 (inputs.suite == 'standard-user-compile' && '51b5aea6ab8740cca701894304f44a79f169e20e') ||
-                (inputs.suite == 'standard-user' && '51b5aea6ab8740cca701894304f44a79f169e20e') ||
+                (inputs.suite == 'standard-user' && '9ab19dddc235fa656544e91ca7cfcfd150c2ff75') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
                 '3feec85dd6958c545b555ceb6499612c1353b964' }}
           persist-credentials: false
