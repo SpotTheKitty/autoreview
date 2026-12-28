@@ -1,5 +1,5 @@
 use crate::commit::Candidate;
-use crate::spool::read_range;
+use crate::spool::{read_range, visit_range};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -445,14 +445,19 @@ impl Plan {
             prefix,
         };
         for index in 0..count {
-            check_interrupt(signal)?;
-            let bytes = plan.prompt_bytes(index)?;
-            if bytes.len() > budget {
-                return Err(capacity_error(
-                    "rendered review pass exceeds --max-prompt-bytes",
-                ));
-            }
-            plan.digests.write_all(&Sha256::digest(bytes))?;
+            // Dry runs and preflight need the exact outgoing digest even for a
+            // large caller-selected budget. Only delivery needs the complete buffer.
+            let mut hash = Sha256::new();
+            let mut remaining = budget;
+            plan.visit_prompt(index, |part| {
+                check_interrupt(signal)?;
+                remaining = remaining.checked_sub(part.len()).ok_or_else(|| {
+                    capacity_error("rendered review pass exceeds --max-prompt-bytes")
+                })?;
+                hash.update(part);
+                Ok(())
+            })?;
+            plan.digests.write_all(&hash.finalize())?;
         }
         Ok(plan)
     }
@@ -517,28 +522,37 @@ impl Plan {
         &self.changes[index % self.changes.len()].records
     }
 
-    fn prompt_bytes(&mut self, index: usize) -> io::Result<Vec<u8>> {
+    fn visit_prompt(
+        &mut self,
+        index: usize,
+        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let p = &self.changes[index % self.changes.len()];
         let batch = index / self.changes.len();
-        let mut bytes = Vec::with_capacity(
-            self.prefix.len()
-                + PASS_HEADER_BYTES
-                + p.context.len()
-                + p.range.len()
-                + p.suffix.len(),
-        );
-        bytes.extend_from_slice(self.prefix.as_bytes());
-        bytes.extend_from_slice(pass_header(index, self.count).as_bytes());
-        bytes.extend_from_slice(batch_header(batch, self.datasets.count()).as_bytes());
-        self.datasets.append(batch, &mut bytes)?;
-        bytes.extend_from_slice(p.context.as_bytes());
-        read_range(&mut self.spool, p.range.clone(), &mut bytes)?;
-        read_range(&mut self.spool, p.suffix.clone(), &mut bytes)?;
-        Ok(bytes)
+        visit(self.prefix.as_bytes())?;
+        visit(pass_header(index, self.count).as_bytes())?;
+        visit(batch_header(batch, self.datasets.count()).as_bytes())?;
+        self.datasets.visit(batch, &mut visit)?;
+        visit(p.context.as_bytes())?;
+        visit_range(&mut self.spool, p.range.clone(), &mut visit)?;
+        visit_range(&mut self.spool, p.suffix.clone(), &mut visit)
     }
 
     pub fn render(&mut self, index: usize) -> io::Result<String> {
-        let bytes = self.prompt_bytes(index)?;
+        let pass = &self.changes[index % self.changes.len()];
+        let batch = index / self.changes.len();
+        let len = self.prefix.len()
+            + pass_header(index, self.count).len()
+            + batch_header(batch, self.datasets.count()).len()
+            + self.datasets.size(batch)
+            + pass.context.len()
+            + pass.range.len()
+            + pass.suffix.len();
+        let mut bytes = Vec::with_capacity(len);
+        self.visit_prompt(index, |part| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        })?;
         let mut expected = [0; 32];
         let offset = (index as u64)
             .checked_mul(32)
@@ -575,6 +589,35 @@ mod tests {
             evidence,
             mixed: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn preflight_hashes_large_file_ranges_in_bounded_pieces() {
+        let text = "界".repeat(90_000);
+        let c = candidate(text.clone(), FileSpan::new("catalog.txt", 0));
+        let temp = tempfile::tempdir().unwrap();
+        let mut plan = Plan::build(
+            &c,
+            String::new(),
+            text.len(),
+            1,
+            Default::default(),
+            temp.path(),
+            &AtomicUsize::new(0),
+        )
+        .unwrap();
+        let mut hash = Sha256::new();
+        let mut size = 0;
+        plan.visit_prompt(0, |piece| {
+            assert!(piece.len() <= 64 * 1024);
+            size += piece.len();
+            hash.update(piece);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(size, text.len());
+        assert_eq!(hash.finalize(), Sha256::digest(&text));
+        assert_eq!(plan.render(0).unwrap(), text);
     }
 
     #[test]

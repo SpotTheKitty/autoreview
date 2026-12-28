@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Dry runs hash file-backed changes and datasets in 64 KiB pieces. The configured prompt budget still applies to every delivered pass.
+
 * Local reviews can plan ordinary staged and unstaged tracked-text patches whose combined size exceeds 64 MiB. Large ordinary files stream through the same capture. When a regular file has both staged and unstaged edits, its frozen index, working text and removed lines must fit each review prompt. Interrupting a local review stops its Git producers and preserves the previous report.
 
 * Codex reviews using an external keyring or auto store require support for omitting personal instructions. Stock Codex 0.180.0 reports the missing capability before review input is sent. File-backed and explicitly selected provider routes still use their private review profiles.
