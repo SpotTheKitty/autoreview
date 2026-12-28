@@ -28,7 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && '938608ed81cff1ccb916e50ce3e723b2deb8fb1e') ||
-                (inputs.suite == 'capture-holder' && '5793a1013519296071355f18c81b399213c6df52') ||
+                (inputs.suite == 'capture-holder' && '54e881ab0d5aea3525f5ac102b4373e8c9a71f7d') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
