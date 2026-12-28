@@ -2,7 +2,7 @@
 name = "openclaw-autoreview"
 version = "0.13.0-alpha.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 description = "Capture and verify inputs for independent code review"
 repository = "https://github.com/openclaw/autoreview"

@@ -144,7 +144,7 @@ The capture diagnostic computes content SHA-256 and verifies the Git blob ID dur
 
 ## Qualify a reviewer
 
-Build with `cargo build --locked --release`. Pass the shipped v0.9.1 helper and the Rust executable to the qualification driver. For example:
+Build with Rust 1.88 or newer using `cargo build --locked --release`. To compare the native executable with the shipped v0.9.1 helper, run the qualification driver.
 
 ```sh
 node scripts/check-engine.mjs /path/to/v0.9.1/skills/autoreview/scripts/autoreview target/release/autoreview codex

@@ -61,12 +61,9 @@ fn valid_url(value: &str) -> bool {
     // literal with its zone removed, then forward the original authority unchanged.
     let (_, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
     let mut parsed_authority = host_port.to_owned();
-    let scoped = host_port.strip_prefix('[').and_then(|host| {
-        let (literal, tail) = host.split_once(']')?;
-        let (ip, zone) = literal.split_once("%25")?;
-        Some((ip, zone, tail))
-    });
-    if let Some((ip, zone, tail)) = scoped {
+    if let Some((literal, tail)) = host_port.strip_prefix('[').and_then(|s| s.split_once(']'))
+        && let Some((ip, zone)) = literal.split_once("%25")
+    {
         if ip.parse::<std::net::Ipv6Addr>().is_err()
             || zone.is_empty()
             || !zone

@@ -151,10 +151,10 @@ fn resolve(
     links: &mut Vec<PathBuf>,
     excluded: Option<&Path>,
 ) -> Result<PathBuf, PathError> {
-    if excluded.is_none() {
-        if let Ok(resolved) = path.canonicalize() {
-            return Ok(resolved);
-        }
+    if excluded.is_none()
+        && let Ok(resolved) = path.canonicalize()
+    {
+        return Ok(resolved);
     }
     // The released helper uses Path.resolve(strict=False). Keep missing tails
     // and apply ".." after resolving each link, even after a missing component.

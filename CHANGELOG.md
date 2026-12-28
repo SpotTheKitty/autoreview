@@ -6,6 +6,8 @@
 
 * Isolated reviewers retain external TLS trust bundles and inspectable certificate directories. Paths resolve before the reviewer changes its working directory. An unsafe or uninspectable directory list is omitted.
 
+* Source builds require Rust 1.88 for the pinned JSON5 parser. CI compiles the packaged crate with the minimum compiler.
+
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 
 * Local reviews honor per-driver Git diff algorithms and configured patch prefixes. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.
