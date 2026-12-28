@@ -66,8 +66,10 @@ jobs:
       - name: Install format and lint components
         run: rustup component add --toolchain stable rustfmt clippy
       - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - run: cargo +stable test --locked --all-targets
+      - id: clippy
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - if: matrix.os != 'macos-15-intel'
+        run: cargo +stable test --locked --all-targets
       - name: Build optimized executable
         if: runner.os != 'Linux'
         env:
@@ -188,19 +190,46 @@ jobs:
         shell: bash
         env:
           OPERATOR_EXPECTATION: ${{ matrix.os == 'windows-2022' && 'server-2022-mxc-unavailable' || '' }}
+          INTEL_RUST_TESTS: ${{ matrix.os == 'macos-15-intel' }}
         run: |
-          install_root=$(mktemp -d)
+          install_root=""
           system_install=""
           capture_pid=""
           core_pid=""
+          rust_pid=""
+          timed_setup() {
+            local label=$1 start=$SECONDS status=0
+            shift
+            if [[ "$INTEL_RUST_TESTS" != true ]]; then "$@"; return; fi
+            echo "Intel setup start: $label"
+            "$@" || status=$?
+            echo "Intel setup end: $label exit=$status elapsed=$((SECONDS-start))s"
+            return "$status"
+          }
+          join_rust_tests() {
+            if [[ -n "$rust_pid" ]]; then
+              local status=0
+              wait "$rust_pid" || status=$?
+              rust_pid=""
+              echo "rust_test_exit=$status" >> "$GITHUB_OUTPUT"
+            fi
+          }
           cleanup() {
+            join_rust_tests
             # Both suites use the extracted archive until their children have exited.
             if [[ -n "$core_pid" ]]; then wait "$core_pid" || true; fi
             if [[ -n "$capture_pid" ]]; then wait "$capture_pid" || true; fi
-            rm -r -- "$install_root"
+            if [[ -n "$install_root" ]]; then rm -r -- "$install_root"; fi
             if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
           }
           trap cleanup EXIT
+          # The vendor install and loopback checks can overlap Intel's Rust tests.
+          # Join before the package install reuses this runner's Cargo intermediates.
+          if [[ "$INTEL_RUST_TESTS" == true ]]; then
+            timed_setup cargo-tests cargo +stable test --locked --all-targets &
+            rust_pid=$!
+          fi
+          install_root=$(mktemp -d)
           if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
             python3 -m venv "$install_root/image-oracle"
             export AUTOREVIEW_IMAGE_ORACLE_PYTHON="$install_root/image-oracle/bin/python"
@@ -208,18 +237,19 @@ jobs:
               --require-hashes -r scripts/qualification-packages/image-oracle.txt
           fi
           cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
-          (cd "$install_root" && npm ci --no-audit --no-fund --ignore-scripts)
+          (cd "$install_root" && timed_setup npm-ci npm ci --no-audit --no-fund --ignore-scripts)
           cli="$install_root/node_modules/.bin/openclaw"
           native=target/release/autoreview
           codex_name=codex
           if [[ "$RUNNER_OS" == Windows ]]; then cli+=.cmd; native+=.exe; codex_name+=.exe; fi
           helper=target/qualification-reference/skills/autoreview/scripts/autoreview
-          node scripts/check-engine.mjs target/qualification-current/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
+          timed_setup openclaw node scripts/check-engine.mjs target/qualification-current/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
           engine_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/"$codex_name")
           [[ ${#engine_bins[@]} == 1 && -x "${engine_bins[0]}" ]]
           codex_bin=${engine_bins[0]}
           source scripts/prepare-ci-codex.sh
-          node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
+          timed_setup codex node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
+          join_rust_tests
           node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
           echo "archives_ready=true" >> "$GITHUB_OUTPUT"
           archives=(target/distribution/autoreview-*.tar.gz)
@@ -304,6 +334,20 @@ jobs:
           echo "Homebrew exit: $brew_exit; Codex provider exits: named=$named_exit hostname=$hostname_exit auth=$auth_exit"
           (( operator_exit == 0 && core_exit == 0 && capture_exit == 0 && brew_exit == 0 &&
              named_exit == 0 && hostname_exit == 0 && auth_exit == 0 ))
+      - name: Verify locked Rust tests on Intel macOS
+        if: "!cancelled() && matrix.os == 'macos-15-intel' && steps.clippy.outcome == 'success'"
+        shell: bash
+        env:
+          REVIEWERS_OUTCOME: ${{ steps.reviewers.outcome }}
+          RUST_TEST_EXIT: ${{ steps.reviewers.outputs.rust_test_exit }}
+        run: |
+          # A prerequisite can skip the entire reviewer step before it starts Cargo.
+          if [[ "$REVIEWERS_OUTCOME" == skipped ]]; then
+            cargo +stable test --locked --all-targets
+          else
+            [[ "$RUST_TEST_EXIT" =~ ^[0-9]+$ ]] || { echo "Missing Intel Rust test result" >&2; exit 1; }
+            exit "$RUST_TEST_EXIT"
+          fi
       - name: Compare native and released POSIX guest review outcomes
         # Guest and loader proof can finish after an independent reviewer fails.
         # Upload and attestation below still require every qualification to pass.
