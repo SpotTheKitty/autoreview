@@ -219,7 +219,11 @@ const server=createServer(async(req,res)=>{
     }
     if (kind.startsWith("filter-unused ")) {
       assert.ok(input.includes("0 staged, 1 unstaged, 1 untracked"));
-      assert.ok(input.includes(kind.slice("filter-unused ".length)), "local patch header differs from the released helper");
+      const [header, hunks] = JSON.parse(kind.slice("filter-unused ".length));
+      const patch = request.input.flatMap(message => message.content ?? []).find(part =>
+        part.type === "input_text" && part.text.includes(header));
+      assert.ok(patch, "local patch header differs from the released helper");
+      assert.ok(patch.text.includes(hunks), "local patch hunks differ from the released helper");
       assert.ok(input.includes("@@ -3 +3 @@"), "local capture lost configured zero-context hunks");
       assert.ok(input.includes("selected-by-home-config"));
       assert.ok(!input.includes("excluded-by-home-config"));

@@ -33,7 +33,8 @@ with m["capture_storage"](Path.cwd()):
         text=m["materialize"](bundle.text)
         print(json.dumps({"selected": "return total > 100;" in text, "paths": sorted(bundle.paths),
             "zero_context": "@@ -3 +3 @@" in text,
-            "header": next((line for line in text.splitlines() if line.startswith("diff --git ") and "discount.js" in line), None)}))
+            "header": next((line for line in text.splitlines() if line.startswith("diff --git ") and "discount.js" in line), None),
+            "hunks": text.partition("\\n@@ ")[2].partition("\\n\\n")[0].rstrip("\\n")}))
     except SystemExit:
         print(json.dumps({"selected":False}))`;
   const reference = () =>
@@ -44,14 +45,17 @@ with m["capture_storage"](Path.cwd()):
         { cwd: repo, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, ...overrides, AUTOREVIEW_GIT: gitExecutable } },
       ),
     );
+  // Moving a rare line among repeated lines gives histogram and Myers different hunks.
+  const originalTail = "// A\n// B\n// A\n// A\n// A\n";
+  const movedTail = "// A\n// A\n// A\n// B\n// A\n";
   const source =
-    "export function discounted(total) {\n  // Include exactly 100.\n  return total >= 100;\n}\n";
+    "export function discounted(total) {\n  // Include exactly 100.\n  return total >= 100;\n}\n" + originalTail;
   git("init", "--template=", "-b", "main");
   writeFileSync(join(repo, "discount.js"), source);
   writeFileSync(join(repo, ".gitattributes"), "*.dat filter=fixture=delta\n*.js diff=Selected\n");
   git("add", "--", "discount.js", ".gitattributes");
   git("commit", "-qm", "establish unfiltered text");
-  writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100"));
+  writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100").replace(originalTail, movedTail));
   const driver = "filter.fixture=delta";
   git("config", "--file", settings, driver + ".clean", "autoreview-fixture-conversion-unavailable");
   git("config", "--file", settings, "diff.context", "0");
@@ -64,6 +68,7 @@ with m["capture_storage"](Path.cwd()):
     ["diff.dirstat", "files,10"], ["diff.statNameWidth", "30"], ["diff.statGraphWidth", "20"],
     ["diff.srcPrefix", "before/"], ["diff.dstPrefix", "after/"], ["diff.autoRefreshIndex", "false"],
     ["diff.trustExitCode", "true"], ["diff.Selected.trustExitCode", "true"],
+    ["diff.algorithm", "myers"], ["diff.Selected.algorithm", "histogram"],
   ]) git("config", "--file", settings, key, value);
   git("config", "--file", settings, "diff.Selected.command", "autoreview-fixture-diff-unavailable");
   git("config", "--file", settings, "diff.Selected.textconv", "autoreview-fixture-textconv-unavailable");
@@ -74,14 +79,14 @@ with m["capture_storage"](Path.cwd()):
   writeFileSync(callerIgnores, "selected.txt\n");
   git("config", "--file", overrides.GIT_CONFIG_GLOBAL, "core.excludesFile", callerIgnores.replaceAll("\\", "/"));
   writeFileSync(join(callerGit, "attributes"), "*.js filter=fixture=delta\n");
-  const { header, ...selection } = reference();
+  const { header, hunks, ...selection } = reference();
   assert.deepEqual(selection, { selected: true, paths: ["discount.js", "selected.txt"], zero_context: true });
-  assert.ok(header, "the released local review must include the tracked patch header");
+  assert.ok(header && hunks.includes("\n@@ "), "the released local review must include the tracked patch and moved lines");
   const index = join(repo, ".git", "index");
   const beforeReview = readFileSync(index);
   let calls = requests();
   const live = await review(
-    "filter-unused " + header,
+    "filter-unused " + JSON.stringify([header, "@@ " + hunks]),
     ["--expect-findings"],
     false,
     ["--mode", "auto"],

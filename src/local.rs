@@ -455,7 +455,7 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
             )
             | (
                 Some(_),
-                "binary" | "cachetextconv" | "funcname" | "xfuncname" | "wordregex"
+                "algorithm" | "binary" | "cachetextconv" | "funcname" | "xfuncname" | "wordregex"
                 | "trustexitcode",
             ) => {}
             _ => {
