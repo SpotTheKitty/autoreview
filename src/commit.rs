@@ -1468,11 +1468,11 @@ fn append_blob<D: Digest>(
     Ok(())
 }
 
-struct CancelReader<'a, R> {
-    inner: R,
-    check: &'a dyn Fn() -> io::Result<()>,
+pub(crate) struct CancelReader<R, F> {
+    pub(crate) inner: R,
+    pub(crate) check: F,
 }
-impl<R: Read> Read for CancelReader<'_, R> {
+impl<R: Read, F: Fn() -> io::Result<()>> Read for CancelReader<R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         (self.check)()?;
         self.inner.read(buf)
@@ -1578,7 +1578,14 @@ mod tests {
             std::fs::write(root.join("value.js"), "working\n")?;
             let index = std::fs::read(root.join(".git/index"))?;
             let base = repo.pin("HEAD")?;
-            let result = crate::local::capture(&repo, base.clone(), false, 512_000, 512_000)?;
+            let result = crate::local::capture(
+                &repo,
+                base.clone(),
+                false,
+                512_000,
+                512_000,
+                &std::sync::atomic::AtomicUsize::new(0),
+            )?;
             let record = &result.mixed["value.js"];
             assert_eq!(record.index_removed.get(&1).unwrap(), "base");
             assert_eq!(record.working_removed.get(&1).unwrap(), "staged");

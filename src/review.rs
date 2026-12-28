@@ -560,6 +560,7 @@ fn check_source(
                 opt.base.is_some(),
                 CAPTURE_LIMIT,
                 opt.budget.saturating_mul(opt.max_passes),
+                signal,
             )
             .is_ok_and(|now| {
                 now.evidence.digest() == *evidence_hash
@@ -797,6 +798,7 @@ pub(crate) fn run_with_repository(
             opt.base.is_some(),
             CAPTURE_LIMIT,
             opt.budget.saturating_mul(opt.max_passes),
+            signal,
         ),
     };
     if let Err(failure) = reviewer::interrupted(signal) {

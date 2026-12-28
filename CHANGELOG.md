@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Local reviews can plan ordinary staged and unstaged tracked-text patches whose combined size exceeds 64 MiB. Large ordinary files stream through the same capture. Mixed-source snapshots and special entries retain their existing admission limits.
+* Local reviews can plan ordinary staged and unstaged tracked-text patches whose combined size exceeds 64 MiB. Large ordinary files stream through the same capture. Mixed-source snapshots and special entries retain their existing admission limits. Interrupting a local review stops its Git diff producers and preserves the previous report.
 
 * Codex reviews using an external keyring or auto store require support for omitting personal instructions. Stock Codex 0.180.0 reports the missing capability before review input is sent. File-backed and explicitly selected provider routes still use their private review profiles.
 

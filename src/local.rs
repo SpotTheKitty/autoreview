@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -226,7 +227,12 @@ impl Change {
         }
     }
 
-    fn append_patch(&self, patches: &Spool, target: &mut Spool) -> io::Result<()> {
+    fn append_patch(
+        &self,
+        patches: &Spool,
+        target: &mut Spool,
+        signal: &AtomicUsize,
+    ) -> io::Result<()> {
         let range = match &self.patch {
             Patch::Bounded(body) => return target.append(body),
             Patch::Spooled(range) => range,
@@ -235,7 +241,10 @@ impl Change {
         source.seek(io::SeekFrom::Start(range.start as u64))?;
         let count = target.append_text(
             crate::spool::TextKind::Source,
-            source.take(range.len() as u64),
+            crate::commit::CancelReader {
+                inner: source.take(range.len() as u64),
+                check: || capture_active(signal),
+            },
             |_| {},
         )?;
         if count != range.len() {
@@ -412,13 +421,14 @@ fn queue_header(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<QueueE
     Ok(result)
 }
 
-struct PatchStore {
+struct PatchStore<'a> {
+    signal: &'a AtomicUsize,
     spool: Spool,
     remaining: usize,
     total_prompt_bytes: usize,
 }
 
-impl PatchStore {
+impl PatchStore<'_> {
     fn tracked(
         &mut self,
         repo: &Repository,
@@ -453,11 +463,18 @@ impl PatchStore {
         }
         // Keep each header paired with its producing Git pipe. Knowing both path
         // queues before reading bodies admits large ordinary text without a second diff.
-        repo.stream(&staged_args, None, |input| {
-            let mut index_input = BufReader::new(input);
+        let signal = self.signal;
+        patch::git_stream(repo, &staged_args, signal, |input| {
+            let mut index_input = BufReader::new(crate::commit::CancelReader {
+                inner: input,
+                check: || capture_active(signal),
+            });
             let index_entries = queue_header(&mut index_input, limit)?;
-            repo.stream(&working_args, None, |input| {
-                let mut working_input = BufReader::new(input);
+            patch::git_stream(repo, &working_args, signal, |input| {
+                let mut working_input = BufReader::new(crate::commit::CancelReader {
+                    inner: input,
+                    check: || capture_active(signal),
+                });
                 let working_entries = queue_header(&mut working_input, limit)?;
                 let staged_names: BTreeSet<_> =
                     index_entries.iter().map(|e| e.path.as_str()).collect();
@@ -1342,13 +1359,22 @@ pub struct ChangeCounts {
     pub untracked: usize,
 }
 
+fn capture_active(signal: &AtomicUsize) -> io::Result<()> {
+    if signal.load(Ordering::Acquire) != 0 {
+        return Err(io::Error::other("local source capture interrupted"));
+    }
+    Ok(())
+}
+
 pub fn capture(
     repo: &Repository,
     base: String,
     explicit: bool,
     limit: usize,
     total_prompt_bytes: usize,
+    signal: &AtomicUsize,
 ) -> io::Result<Candidate> {
+    capture_active(signal)?;
     let projected_autocrlf = repo.projected_autocrlf()?;
     let LocalGit {
         dir: tmp, links, ..
@@ -1380,6 +1406,7 @@ pub fn capture(
         !crate::path_policy::sensitive(path, false, true) && !repo.root.join(path).is_symlink()
     });
     let mut patches = PatchStore {
+        signal,
         spool: Spool::new(&repo.root)?,
         remaining: limit,
         total_prompt_bytes,
@@ -1485,7 +1512,7 @@ pub fn capture(
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
             c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
-            c.append_patch(&patches.spool, &mut evidence)?;
+            c.append_patch(&patches.spool, &mut evidence, signal)?;
         }
         let untracked_section = if new {
             let content = working
@@ -1532,7 +1559,7 @@ pub fn capture(
             if let Some(section) = &untracked_section {
                 evidence.append(section)?;
             } else if let Some(change) = b {
-                change.append_patch(&patches.spool, &mut evidence)?;
+                change.append_patch(&patches.spool, &mut evidence, signal)?;
             }
         }
         if let Some(c) = a.filter(|_| new || b.is_some()) {
@@ -1612,6 +1639,16 @@ pub fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture(
+        repo: &Repository,
+        base: String,
+        explicit: bool,
+        limit: usize,
+        capacity: usize,
+    ) -> io::Result<Candidate> {
+        super::capture(repo, base, explicit, limit, capacity, &AtomicUsize::new(0))
+    }
     use std::process::Command;
 
     fn git(repo: &Path, args: &[&str]) {
@@ -1659,6 +1696,7 @@ mod tests {
             .unwrap()
             .dir;
         let mut store = PatchStore {
+            signal: &AtomicUsize::new(0),
             spool: Spool::new(root).unwrap(),
             remaining: limit,
             total_prompt_bytes: usize::MAX,
