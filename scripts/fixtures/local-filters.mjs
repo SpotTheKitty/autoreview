@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export async function qualifyLocalFilters({
@@ -120,8 +120,13 @@ with m["capture_storage"](Path.cwd()):
   git("config", "--local", "core.bigFileThreshold", "1k");
   git("config", "--file", settings, "diff.autoRefreshIndex", "true");
   assert.equal(reference().selected, true);
+  // Leave unchanged content with stale index stat data after the reference has run.
+  const staleTime = new Date("2001-01-01T00:00:00Z");
+  utimesSync(join(repo, ".gitattributes"), staleTime, staleTime);
+  const beforeRefresh = readFileSync(index);
   const mixed = await review("mixed-size-threshold", ["--expect-findings"], false, ["--mode", "local"], repo, overrides);
   assert.equal(mixed.code, 0, mixed.diagnostic);
+  assert.deepEqual(readFileSync(index), beforeRefresh, "auto-refresh modified the repository index");
   assert.equal(requests(), calls + 1);
   prior = readFileSync(jsonPath);
   const finding = JSON.parse(prior).findings[0];
