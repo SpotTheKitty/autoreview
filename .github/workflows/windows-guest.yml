@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
+        options: [command, duplex, protected-skill, components, components-c, broker-retirement, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
 
 permissions:
   contents: read
@@ -28,6 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && '5ef4c8774678675629e343a9f69c08dfb50ddb78') ||
+                (inputs.suite == 'broker-retirement' && 'b64ff882908dbc9923e5c859030ffed449012649') ||
                 (inputs.suite == 'capture-holder' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
@@ -266,7 +267,7 @@ jobs:
           "OPENCLAW_E2E_AUTOREVIEW_SKILL=$skill" >> $env:GITHUB_ENV
           "Source-built guest $($build.source_revision), $($build.target), SHA256 $digest." >> $env:GITHUB_STEP_SUMMARY
       - name: Prepare the Rust console fixture target
-        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
+        if: inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'broker-retirement' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -358,7 +359,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile' && inputs.suite != 'standard-user-prebuilt'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'broker-retirement' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile' && inputs.suite != 'standard-user-prebuilt'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
@@ -699,6 +700,95 @@ jobs:
           } | ConvertTo-Json -Depth 3 -Compress
           Write-Output "[windows-cli-components] $receipt"
           "Passed native Windows CLI components: $expectedPassed cases; $expectedSkipped explicitly named POSIX-only skips." >> $env:GITHUB_STEP_SUMMARY
+      - name: Verify production broker retirement on Windows
+        if: inputs.suite == 'broker-retirement'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          OPENCLAW_VITEST_RUNTIME: node
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cpus = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Architecture })
+          if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or
+              $cpus.Count -eq 0 -or @($cpus | Where-Object { $_ -ne 12 }).Count -gt 0 -or
+              (node -p process.arch) -cne 'arm64' -or (node --version) -cne 'v24.24.0') {
+            throw 'Native Windows 11 ARM64 and the pinned ARM64 Node are required.'
+          }
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -cne 'b64ff882908dbc9923e5c859030ffed449012649') {
+            throw 'The production broker source revision does not match.'
+          }
+          $brokerReport = Join-Path $env:RUNNER_TEMP 'windows-production-broker.json'
+          $addonReport = Join-Path $env:RUNNER_TEMP 'windows-production-addon.json'
+          if ((Test-Path -LiteralPath $brokerReport) -or (Test-Path -LiteralPath $addonReport)) {
+            throw 'Production broker reports must be fresh.'
+          }
+          $brokerFilter = '^(?:keeps the temporary agent state under CLI custody through (?:external-sibling|inside-sibling|stalled(?:-interrupt)?)|completes embedded execution when its allocated state has already been removed)$'
+          $addonFilter = '^retains a loaded addon token after completed source and cache close until host exit$'
+          node scripts/run-vitest.mjs src/commands/agent-exec-broker-retirement.test.ts --testNamePattern $brokerFilter --reporter=verbose --reporter=json "--outputFile=$brokerReport"
+          if ($LASTEXITCODE -ne 0) { throw 'Production broker retirement tests failed.' }
+          node scripts/run-vitest.mjs src/plugins/plugin-source-capture-directory.test.ts --testNamePattern $addonFilter --reporter=verbose --reporter=json "--outputFile=$addonReport"
+          if ($LASTEXITCODE -ne 0) { throw 'Production loaded-addon retirement test failed.' }
+          $validate = @'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const [host, ...reports] = process.argv.slice(1);
+          assert.match(host, /^[a-f0-9]{40}$/);
+          assert.equal(reports.length, 2);
+          const specs = [
+            {
+              file: 'src/commands/agent-exec-broker-retirement.test.ts', notSelected: 3,
+              titles: [
+                ...['external-sibling', 'inside-sibling', 'stalled', 'stalled-interrupt'].map(
+                  mode => `keeps the temporary agent state under CLI custody through ${mode}`),
+                'completes embedded execution when its allocated state has already been removed',
+              ],
+            },
+            {
+              file: 'src/plugins/plugin-source-capture-directory.test.ts', notSelected: 36,
+              titles: ['retains a loaded addon token after completed source and cache close until host exit'],
+            },
+          ];
+          const files = specs.map((spec, index) => {
+            const stat = fs.lstatSync(reports[index]);
+            assert(stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= 2 * 1024 * 1024);
+            const result = JSON.parse(fs.readFileSync(reports[index], 'utf8'));
+            const total = spec.titles.length + spec.notSelected;
+            assert.equal(result.success, true);
+            assert.equal(result.numTotalTests, total);
+            assert.equal(result.numPassedTests, spec.titles.length);
+            assert.equal(result.numPendingTests, spec.notSelected);
+            assert.equal(result.numFailedTests, 0);
+            assert.equal(result.numTodoTests, 0);
+            assert.equal(result.testResults.length, 1);
+            const suite = result.testResults[0];
+            assert.equal(suite.status, 'passed');
+            assert(suite.name.replaceAll('\\', '/').endsWith('/' + spec.file));
+            const cases = suite.assertionResults;
+            assert.equal(cases.length, total);
+            assert.equal(new Set(cases.map(test => test.title)).size, total);
+            for (const title of spec.titles) {
+              const matches = cases.filter(test => test.title === title);
+              assert.equal(matches.length, 1);
+              assert.equal(matches[0].status, 'passed');
+            }
+            for (const test of cases) {
+              assert.equal(test.status, spec.titles.includes(test.title) ? 'passed' : 'skipped');
+            }
+            return { file: spec.file, selectedPassed: spec.titles.length, selectedSkipped: 0,
+              notSelected: spec.notSelected, passedTitles: spec.titles };
+          });
+          console.log('[windows-broker-retirement] ' + JSON.stringify({
+            schema: 'windows-broker-retirement-v1', host, node: process.version,
+            platform: process.platform, arch: process.arch,
+            selectedPassed: 6, selectedSkipped: 0, notSelected: 39, files,
+          }));
+          '@
+          node --input-type=module -e $validate $head $brokerReport $addonReport
+          if ($LASTEXITCODE -ne 0) { throw 'Production broker report validation failed.' }
+          'Passed all 6 selected production broker/addon cases; 39 other cases were not selected.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
         if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git') }}
         shell: pwsh
