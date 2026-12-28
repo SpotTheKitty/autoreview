@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Local reviews honor the repository's `core.bigFileThreshold` when deciding whether a changed file can be reviewed as text.
 * Isolated Codex reviews share the operator's file login lock so concurrent reviews and account updates serialize credential writes.
 
 * Windows stream guests initialize their private index and sparse-checkout repositories using an invocation-owned Git template.

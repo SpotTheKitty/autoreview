@@ -748,6 +748,7 @@ fn local_git(
     setting("core.autocrlf", &repo.autocrlf()?)?;
     let mut sparse = false;
     for key in [
+        "core.bigfilethreshold",
         "core.filemode",
         "core.eol",
         "core.ignorecase",
@@ -758,18 +759,21 @@ fn local_git(
         "index.sparse",
     ] {
         if keys.split('\0').any(|k| k == key) {
-            let kind = if key == "core.eol" {
-                "--type=bool-or-str"
-            } else {
-                "--type=bool"
+            let kind = match key {
+                // Git diff owns the size syntax and uses it to classify regular files as binary.
+                "core.bigfilethreshold" => "--no-type",
+                "core.eol" => "--type=bool-or-str",
+                _ => "--type=bool",
             };
-            let value =
-                String::from_utf8(repo.read(&["config", "--includes", kind, "--get", key], 128)?)
-                    .map_err(io::Error::other)?;
+            let value = repo.read(&["config", "--includes", "--null", kind, "--get", key], 128)?;
+            let value = std::str::from_utf8(&value)
+                .map_err(io::Error::other)?
+                .strip_suffix('\0')
+                .ok_or_else(|| io::Error::other("invalid Git config response"))?;
             if key == "core.sparsecheckout" {
-                sparse = value.trim_end() == "true";
+                sparse = value == "true";
             }
-            setting(key, value.trim_end())?;
+            setting(key, value)?;
         }
     }
     let attrs = path_from_git(repo, "info/attributes")?;

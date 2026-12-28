@@ -96,6 +96,30 @@ with m["capture_storage"](Path.cwd()):
     assert.equal(requests(), calls);
     assert.deepEqual(readFileSync(jsonPath), prior);
   };
+  git("add", "--", "discount.js");
+  writeFileSync(join(repo, "discount.js"), source);
+  git("config", "--local", "core.bigFileThreshold", "1");
+  for (const side of [[], ["--cached"]]) {
+    assert.equal(git("diff", "--no-ext-diff", "--no-textconv", "--numstat", ...side, "--", "discount.js").toString().trim(), "-\t-\tdiscount.js");
+  }
+  await check(false);
+  calls = requests();
+  const binary = await review("filter-size-binary", [], false, ["--mode", "local"], repo, overrides);
+  assert.notEqual(binary.code, 0);
+  assert.equal(requests(), calls);
+  assert.deepEqual(readFileSync(jsonPath), prior);
+  git("config", "--local", "core.bigFileThreshold", "1k");
+  assert.equal(reference().selected, true);
+  const mixed = await review("mixed-size-threshold", ["--expect-findings"], false, ["--mode", "local"], repo, overrides);
+  assert.equal(mixed.code, 0, mixed.diagnostic);
+  assert.equal(requests(), calls + 1);
+  prior = readFileSync(jsonPath);
+  const finding = JSON.parse(prior).findings[0];
+  assert.deepEqual(finding.code_location, { file_path: "discount.js", line: 3 });
+  assert.equal(finding.source_attribution.target, "index");
+  git("config", "--local", "--unset", "core.bigFileThreshold");
+  git("reset", "-q", "HEAD", "--", "discount.js");
+  writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100"));
   git("config", "--file", settings, "diff.colorMoved", "invalid-fixture-mode");
   await check(false);
   git("config", "--file", settings, "diff.colorMoved", "zebra");
