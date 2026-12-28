@@ -339,6 +339,20 @@ fn main() {
     }
     let schema = args.iter().position(|a| a == "--output-schema").unwrap() + 1;
     let runtime = std::path::Path::new(&args[schema]).parent().unwrap();
+    #[cfg(target_os = "macos")]
+    if let Some(store) = behavior.strip_prefix("os-keyring-").and_then(|s| s.strip_suffix("-saved"))
+    {
+        // Bind the status comparison to the homes and store used by this vendor exec.
+        let root = std::path::Path::new(env!("TEST_BEHAVIOR")).parent().unwrap();
+        let codex_home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
+        let expected = root.join("operator-home/.codex").canonicalize().unwrap();
+        assert!(codex_home.canonicalize().unwrap() == expected);
+        for key in ["HOME", "USERPROFILE"] {
+            assert!(std::path::PathBuf::from(env::var_os(key).unwrap()) == runtime.join("home"));
+        }
+        let store_flag = format!("cli_auth_credentials_store=\"{store}\"");
+        assert!(args.iter().any(|arg| arg == store_flag.as_str()));
+    }
     fs::write(env!("TEST_RUNTIME"), runtime.to_str().unwrap()).unwrap();
     if behavior == "multi-omit-final" {
         // Preserve a genuine completed event, but send its last message elsewhere.

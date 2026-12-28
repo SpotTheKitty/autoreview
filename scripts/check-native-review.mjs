@@ -114,15 +114,16 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
     const bytes=Buffer.concat(chunks);
     const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
-    loginState.checkInstructions?.(request);
+    const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase.startsWith("login-file") ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
+    const bearerMatches=req.headers.authorization==="Bearer "+bearer;
+    loginState.checkInstructions?.(request,bearerMatches);
     if(loginCase==="login-namespace-ephemeral-saved") {
       assert.equal(req.headers.authorization,undefined);
       loginState.unauthenticated++;
       res.writeHead(401,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
       return;
     }
-    const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase.startsWith("login-file") ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
-    assert.equal(req.headers.authorization,"Bearer "+bearer);
+    assert.ok(bearerMatches,"request bearer did not match the expected fixture identity");
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
     const input=JSON.stringify(request.input);
 
@@ -533,7 +534,7 @@ try {
     delete env.CODEX_API_KEY;
     const setup = { ...env, ...session, CODEX_HOME: external };
     writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
-    await withHostedKeychain(home, setup, async () => {
+    await withHostedKeychain(home, setup, async inspectHomes => {
       let loginError;
       try {
         execFileSync(vendor, ["login", "--with-api-key"], {
@@ -550,12 +551,21 @@ try {
           assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
           const before = requests;
           let observed = 0;
-          loginState.checkInstructions = request => {
+          let homeStatus;
+          loginState.checkInstructions = (request, bearerMatches) => {
             const text = JSON.stringify(request);
             for (const guide of ["checkout", "profile", "refresh"]) {
               if (text.includes(marker + "-" + guide)) includedGuides.add(store + "/" + guide);
             }
             if (++observed === 1) writeFileSync(override, marker + "-refresh", { flag: "wx" });
+            // The request captures the cold lookup before either status probe can warm it.
+            if (inspectHomes) {
+              const runtime = readFileSync(join(root,"runtime"),"utf8");
+              homeStatus ??= inspectHomes(vendor, store, join(runtime,"home"));
+              console.log(JSON.stringify({ macos_keyring: {
+                store, request: observed, ...homeStatus, bearer_matches: bearerMatches,
+              } }));
+            }
           };
           // POSIX refreshes within the same review after the private shell read.
           // Windows reopens the profile on a second launch with the saved login.
