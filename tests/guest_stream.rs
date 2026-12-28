@@ -159,6 +159,7 @@ fn response(pass: &Value, model: &str, final_report: &str) -> Value {
 fn reviews_an_explicit_non_main_branch_base() {
     let root = fixture();
     git(root.path(), &["branch", "maintenance-base"]);
+    git(root.path(), &["checkout", "--detach", "-q"]);
     fs::write(
         root.path().join("repo/change.js"),
         "export const changed = true;\n",
@@ -172,8 +173,9 @@ fn reviews_an_explicit_non_main_branch_base() {
     );
     let pass = guest.pass(1);
     let prompt = pass["prompt"].as_str().unwrap();
-    assert!(prompt.contains("Assess supplied evidence even without a checkout"));
-    assert!(prompt.contains("incomplete if the evidence cannot support an assessment"));
+    assert!(prompt.contains("Branch: detached HEAD\n"));
+    assert!(prompt.contains("Review this pass alone. No checkout or questions"));
+    assert!(prompt.contains("Unsupported/unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
     assert_eq!(guest.finish(0)["status"]["report_produced"], true);
@@ -368,6 +370,7 @@ fn discovers_only_a_complete_matching_installation() {
 #[test]
 fn binds_consecutive_passes_to_one_run_and_one_admitted_model() {
     let root = fixture();
+    git(root.path(), &["switch", "-c", "scope/note-☃"]);
     for name in ["first.txt", "second.txt"] {
         let content = format!("{name}: {}\n", "x".repeat(70)).repeat(4200);
         fs::write(root.path().join("repo").join(name), content).unwrap();
@@ -378,11 +381,40 @@ fn binds_consecutive_passes_to_one_run_and_one_admitted_model() {
         &["commit", "-qm", "Changes requiring two passes"],
     );
     for changed in [false, true] {
-        let mut guest = Guest::start(root.path(), &["--mode", "commit", "--commit", "HEAD"]);
+        let mut guest = Guest::start(
+            root.path(),
+            &[
+                "--mode",
+                "commit",
+                "--commit",
+                "HEAD",
+                "--prompt",
+                "Check both files.",
+            ],
+        );
         let first = guest.pass(1);
         assert_eq!(first["passes"], 2);
         guest.send(&response(&first, "selected", CLEAN));
         let second = guest.pass(2);
+        for (ordinal, pass) in [1, 2].into_iter().zip([&first, &second]) {
+            let prompt = pass["prompt"].as_str().unwrap();
+            assert!(prompt.contains(&format!("Pass {ordinal:04}/0002.\n")));
+            for instruction in [
+                r#"Branch: "scope/note-\u2603""#,
+                "Review this pass alone",
+                "likelihood/impact vs fix cost",
+                "Smallest changed repo file:line",
+                "Only commit/author blame needs a verified raw-parent patch",
+                "No project runs or nested reviews",
+                "No checkout or questions",
+                "Read-only. Check external contracts",
+                "Unsupported/unfinished: incomplete",
+                "Uncertainty in overall_explanation",
+                "Check both files.",
+            ] {
+                assert!(prompt.contains(instruction), "{instruction}");
+            }
+        }
         assert_eq!(first["run_id"], second["run_id"]);
         assert_ne!(first["prompt_sha256"], second["prompt_sha256"]);
         guest.send(&response(

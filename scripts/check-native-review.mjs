@@ -228,6 +228,8 @@ const server=createServer(async(req,res)=>{
     if (kind.startsWith("tabular")) report=tabularReport(kind,input,good,bad,finding);
     if (kind === "compressed") {
       for (const row of archive.provenance) assert.ok(input.includes(row),row);
+      assert.ok(input.includes(".gz path:decoded line (1 for gzip-only), null source_attribution"));
+      assert.ok(input.includes("Blob IDs bind bytes. Syntax/generator unverified."));
       assert.ok(!input.includes("working-copy-only"));
       report=input.includes("+threshold = 101") ? {...bad,findings:[{...finding,code_location:{file_path:archive.name,line:3}}]} : good;
     }

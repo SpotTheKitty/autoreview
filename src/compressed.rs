@@ -275,6 +275,7 @@ impl Budget {
             evidence.append(&summary)?;
         }
         span.repeated_suffix = Some(evidence.len());
+        evidence.append(".gz path:decoded line (1 for gzip-only), null source_attribution. Blob IDs bind bytes. Syntax/generator unverified.\n")?;
         evidence.append(&provenance)?;
         op.remaining()?;
         Ok(())
