@@ -738,22 +738,21 @@ pub(crate) fn run_with_repository(
         result => result?,
     };
     let branch = repo.read(&["branch", "--show-current"], 32768);
-    if opt.mode == "auto" {
-        if crate::local::dirty(&repo)? {
-            opt.mode = "local".into();
-        } else {
-            let current = match branch {
-                Ok(ref name) => name,
-                Err(error) => return Err(error),
-            };
-            if current.trim_ascii() == b"main" {
-                return Err(io::Error::other(
-                    "no review target: clean main checkout and no forced mode",
-                ));
-            }
-            opt.mode = "branch".into();
-        }
+    if opt.mode == "auto" && crate::local::dirty(&repo)? {
+        opt.mode = "local".into();
     }
+    let branch = if opt.mode == "auto" {
+        let current = branch?;
+        if current.trim_ascii() == b"main" {
+            return Err(io::Error::other(
+                "no review target: clean main checkout and no forced mode",
+            ));
+        }
+        opt.mode = "branch".into();
+        Some(current)
+    } else {
+        branch.ok()
+    };
     if opt.review_batches.is_some()
         && (opt.mode != "branch"
             || opt.escape_non_utf8
@@ -866,7 +865,7 @@ pub(crate) fn run_with_repository(
          Unsupported/unfinished: incomplete. No findings: patch correct.\n",
         opt.mode, opt.threshold
     );
-    if let Ok(bytes) = branch {
+    if let Some(bytes) = branch {
         let name = bytes.trim_ascii_end();
         let label = match std::str::from_utf8(name) {
             Ok("") => "detached HEAD".into(),
