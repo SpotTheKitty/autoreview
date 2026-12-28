@@ -141,19 +141,53 @@ fn policy(config: &toml::Table) -> io::Result<Policy> {
     })
 }
 
-pub(crate) fn shell_disabled(config: &toml::Table) -> io::Result<bool> {
-    let Some(features) = config.get("features") else {
-        return Ok(false);
-    };
-    let features = features
-        .as_table()
-        .ok_or_else(|| io::Error::other("invalid Codex features table"))?;
-    match features.get("shell_tool") {
-        None => Ok(false),
-        Some(value) => value
-            .as_bool()
-            .map(|enabled| !enabled)
-            .ok_or_else(|| io::Error::other("invalid Codex shell tool setting")),
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ReviewFeatures {
+    shell_disabled: bool,
+    respect_system_proxy: Option<bool>,
+    system_proxy_fallback: Option<bool>,
+}
+
+impl ReviewFeatures {
+    pub(crate) fn read(config: &toml::Table) -> io::Result<Self> {
+        let Some(features) = config.get("features") else {
+            return Ok(Self::default());
+        };
+        let features = features
+            .as_table()
+            .ok_or_else(|| io::Error::other("invalid Codex features table"))?;
+        let flag = |name: &str| {
+            features
+                .get(name)
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or_else(|| io::Error::other(format!("invalid Codex feature {name}")))
+                })
+                .transpose()
+        };
+        Ok(Self {
+            shell_disabled: flag("shell_tool")? == Some(false),
+            respect_system_proxy: flag("respect_system_proxy")?,
+            system_proxy_fallback: flag("system_proxy_fallback")?,
+        })
+    }
+
+    pub(crate) fn configure_transport(&self, cmd: &mut Command) {
+        for (key, value) in [
+            ("respect_system_proxy", self.respect_system_proxy),
+            ("system_proxy_fallback", self.system_proxy_fallback),
+        ] {
+            if let Some(enabled) = value {
+                cmd.args(["-c", &format!("features.{key}={enabled}")]);
+            }
+        }
+    }
+
+    pub(crate) fn restrict_shell(&self, cmd: &mut Command) {
+        if self.shell_disabled {
+            cmd.args(["-c", "features.shell_tool=false"]);
+        }
     }
 }
 

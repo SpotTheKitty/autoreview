@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Codex reviews preserve the operator’s proxy environment and explicit system-proxy preferences across login and provider selection. Invalid proxy URLs stop review before contacting the provider.
+
 * Local review prompts report how many staged, unstaged and untracked paths the capture selected.
 
 * Local reviews honor per-driver Git diff algorithms and configured patch prefixes. They accept index refresh and external diff exit-code settings. The private capture still disables external diff commands.

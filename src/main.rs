@@ -25,6 +25,7 @@ mod plan;
 mod preflight;
 #[cfg(unix)]
 mod private;
+mod proxy;
 mod replay;
 mod result;
 mod review;

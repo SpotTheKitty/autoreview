@@ -126,16 +126,9 @@ impl Redactor {
     }
     pub fn from_env() -> io::Result<Self> {
         Self::new(
-            [
-                "ALL_PROXY",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "all_proxy",
-                "http_proxy",
-                "https_proxy",
-            ]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok()),
+            crate::proxy::URL_KEYS
+                .into_iter()
+                .filter_map(|k| std::env::var(k).ok()),
         )
     }
 

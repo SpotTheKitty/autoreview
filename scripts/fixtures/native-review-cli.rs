@@ -352,7 +352,22 @@ fn main() {
             .into();
     }
     let mut cmd = vendor_command();
-    cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
+    let url = if behavior.starts_with("login-file-proxy-") {
+        // Stop before inference unless the URL is our own loopback proxy.
+        let listener = env!("TEST_URL").strip_prefix("http://").unwrap().strip_suffix("/v1").unwrap();
+        let expected = format!("http://fixture-user:fixture-proxy-token@{listener}");
+        assert!(env::var("HTTP_PROXY").ok().as_ref() == Some(&expected), "fixture proxy was not selected");
+        if cfg!(target_os = "linux") || behavior == "login-file-proxy-disabled" {
+            "http://responses-proxy.invalid/v1"
+        } else {
+            // Native macOS and Windows system discovery can authoritatively
+            // select Direct before considering an environment proxy.
+            env!("TEST_URL")
+        }
+    } else {
+        env!("TEST_URL")
+    };
+    cmd.args(["-c", &format!("openai_base_url=\"{url}\"")]);
     cmd.args(args);
     if behavior == "stream" {
         spawn_descendant();

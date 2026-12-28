@@ -81,7 +81,7 @@ export async function loginEndpoints(req, res, state) {
   return false;
 }
 
-export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, requests, shim }) {
+export async function qualifyFileLogin({ env, home, repo, review, jsonPath, state, requests, shim, proxyUrl }) {
   const external = join(home, ".codex");
   mkdirSync(external);
   const auth = join(external, "auth.json"),
@@ -109,7 +109,33 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     assert.equal(result.code, 0, result.diagnostic);
     assert.equal(requests() - beforeFile, process.platform === "win32" ? 1 : 2);
     const fileConfig = readFileSync(config, "utf8");
+    const noProxy = "127.0.0.1,localhost,autoreview-proxy-control.invalid";
+    const proxyEnv = { HTTP_PROXY: proxyUrl, http_proxy: proxyUrl, NO_PROXY: noProxy, no_proxy: noProxy };
     const checkGuides = state.checkInstructions;
+    for (const enabled of [true, false]) {
+      writeFileSync(config, fileConfig + `features.respect_system_proxy = ${enabled}\nfeatures.system_proxy_fallback = false\n`);
+      const before = requests();
+      result = await review("login-file-proxy-" + (enabled ? "enabled" : "disabled"), [], false, undefined, repo, proxyEnv);
+      assert.equal(result.code, 0, result.diagnostic);
+      assert.ok(!result.diagnostic.includes("fixture-proxy-token"));
+      assert.ok(!readFileSync(jsonPath, "utf8").includes("fixture-proxy-token"));
+      const shellFollowup = enabled && process.platform !== "win32";
+      assert.equal(requests(), before + (shellFollowup ? 2 : 1));
+    }
+    const priorProxyReport = readFileSync(jsonPath);
+    state.checkInstructions = request => {
+      checkGuides(request);
+      writeFileSync(config, fileConfig + "features.respect_system_proxy = false\nfeatures.system_proxy_fallback = true\n");
+    };
+    result = await review("login-file-proxy-disabled", [], false, undefined, repo, proxyEnv);
+    assert.equal(result.status.reason, "configuration_changed", result.diagnostic);
+    assert.deepEqual(readFileSync(jsonPath), priorProxyReport);
+    const beforeMalformed = requests();
+    result = await review("login-file-proxy-disabled", [], false, undefined, repo, { ...proxyEnv, HTTP_PROXY: "http://fixture:private-fixture-value@proxy.invalid/path" });
+    assert.notEqual(result.code, 0);
+    assert.equal(requests(), beforeMalformed);
+    assert.ok(!result.diagnostic.includes("private-fixture-value"));
+    assert.deepEqual(readFileSync(jsonPath), priorProxyReport);
     let changeRestriction = false, restrictedRequests = 0;
     state.checkInstructions = request => {
       checkGuides(request);
@@ -261,6 +287,8 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         codex_file_login: true,
         restricted_shell_requests: restrictedRequests,
         isolated_file_login_requests: observed,
+        environment_proxy_traversed: true,
+        system_proxy_feature_on_and_off: true,
         managed_policy_denial: true,
         shared_file_login_lock: true,
         credential_refresh_persisted: true,

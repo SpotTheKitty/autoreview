@@ -180,7 +180,8 @@ pub struct Runner<'a> {
     settings: &'a Settings,
     images: &'a crate::images::Images,
     profile: Option<PathBuf>,
-    codex_shell_disabled: bool,
+    codex_features: codex_login::ReviewFeatures,
+    codex_proxy_env: Vec<(&'static str, std::ffi::OsString)>,
     codex_login: Option<codex_login::Login>,
     codex_provider: Option<crate::codex_provider::Route>,
     pending_codex_provider: Option<crate::codex_provider::Route>,
@@ -315,7 +316,12 @@ impl<'a> Runner<'a> {
         let named = crate::codex_provider::selector(&settings.codex_config)?;
         let mut codex_provider = None;
         let mut codex_login = None;
-        let mut codex_shell_disabled = false;
+        let mut codex_features = codex_login::ReviewFeatures::default();
+        let codex_proxy_env = if settings.engine == Engine::Codex {
+            crate::proxy::environment()?
+        } else {
+            Vec::new()
+        };
         let mut pending_codex_provider = None;
         if let Some(source) = profile
             .as_deref()
@@ -325,7 +331,7 @@ impl<'a> Runner<'a> {
                 crate::codex_hostname::trusted_config(repo, source)?;
             }
             let config = codex_login::read_config(repo, source)?;
-            codex_shell_disabled = codex_login::shell_disabled(&config)?;
+            codex_features = codex_login::ReviewFeatures::read(&config)?;
             let id = match &settings.codex_route {
                 Some(host) => Some(crate::codex_hostname::provider(&config, host)?),
                 None => named,
@@ -410,7 +416,8 @@ impl<'a> Runner<'a> {
             images,
             first_stage: None,
             profile,
-            codex_shell_disabled,
+            codex_features,
+            codex_proxy_env,
             codex_login,
             codex_provider,
             pending_codex_provider,
@@ -516,6 +523,19 @@ impl<'a> Runner<'a> {
         }
     }
 
+    fn codex_network_command(&self) -> Command {
+        let mut cmd = self.command();
+        // The login probe and review share the frozen operator transport. Capability
+        // probes keep an empty profile and do not receive proxy credentials.
+        self.codex_features.configure_transport(&mut cmd);
+        cmd.envs(
+            self.codex_proxy_env
+                .iter()
+                .map(|(key, value)| (*key, value)),
+        );
+        cmd
+    }
+
     pub fn verify_config(&self, repo: &Repository) -> io::Result<()> {
         if let Some(source) = self
             .profile
@@ -526,9 +546,9 @@ impl<'a> Runner<'a> {
                 Some(login) => login.verified_config(repo)?,
                 None => codex_login::read_config(repo, source)?,
             };
-            if codex_login::shell_disabled(&config)? != self.codex_shell_disabled {
+            if codex_login::ReviewFeatures::read(&config)? != self.codex_features {
                 return Err(io::Error::other(
-                    "Codex shell tool setting changed during review",
+                    "Codex review feature settings changed during review",
                 ));
             }
         }
@@ -551,7 +571,7 @@ impl<'a> Runner<'a> {
         if self.pending_codex_provider.is_none() {
             return Ok(());
         }
-        let mut cmd = self.command();
+        let mut cmd = self.codex_network_command();
         self.isolation(&mut cmd, false);
         if let Some(login) = &self.codex_login {
             login.configure_status(&mut cmd);
@@ -955,7 +975,7 @@ impl<'a> Runner<'a> {
             .write_all(prompt.as_bytes())
             .and_then(|_| stdin.rewind())
             .map_err(|_| Failure::new("runtime_error"))?;
-        let mut cmd = self.command();
+        let mut cmd = self.codex_network_command();
         if let Some(key) = key {
             cmd.env("CODEX_API_KEY", key);
         }
@@ -980,11 +1000,7 @@ impl<'a> Runner<'a> {
         // Exec inherits root config overrides, but the interactive CLI owns
         // --ask-for-approval. Refuse escalation in the actual review thread.
         cmd.args(["-c", r#"approval_policy="never""#]);
-        // The private home omits personal instructions. An operator's shell
-        // restriction still applies to every login, provider and fallback route.
-        if self.codex_shell_disabled {
-            cmd.args(["-c", "features.shell_tool=false"]);
-        }
+        self.codex_features.restrict_shell(&mut cmd);
         if let Some(login) = &self.codex_login {
             login.configure_exec(&mut cmd);
         } else {

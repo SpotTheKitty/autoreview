@@ -99,8 +99,17 @@ const server=createServer(async(req,res)=>{
       assert.equal(readFileSync(join(root,"vendor.log"),"utf8"),"exec","preflight used the saved identity");
       if(await loginEndpoints(req,res,loginState)) return;
     }
-    if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     const loginCase=readFileSync(behavior,"utf8");
+    const proxyCase = loginCase.startsWith("login-file-proxy-");
+    const usesEnvProxy = proxyCase && (process.platform === "linux" || loginCase === "login-file-proxy-disabled");
+    const responseTarget = usesEnvProxy ? "http://responses-proxy.invalid/v1/responses" : "/v1/responses";
+    if(req.method!=="POST" || req.url!==responseTarget){res.writeHead(404).end();return;}
+    if (proxyCase) {
+      const features = (req.headers["x-codex-beta-features"] ?? "").split(",");
+      assert.equal(features.includes("respect_system_proxy"), loginCase === "login-file-proxy-enabled");
+      const proxyAuth = usesEnvProxy ? "Basic " + Buffer.from("fixture-user:fixture-proxy-token").toString("base64") : undefined;
+      assert.ok(req.headers["proxy-authorization"] === proxyAuth, "unexpected fixture proxy authentication");
+    }
     const chunks=[]; let received=0;
     for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
     const bytes=Buffer.concat(chunks);
@@ -126,7 +135,8 @@ const server=createServer(async(req,res)=>{
     }
     // A noninteractive POSIX review must be able to run an ordinary read in
     // its private shell. The tool result is the next request's evidence.
-    const shellProbe = (kind === "login-file" || kind === "login-namespace-ephemeral-key" || kind.startsWith("os-keyring-")) && process.platform !== "win32";
+    const proxyShell = kind === "login-file-proxy-enabled";
+    const shellProbe = (proxyShell || kind === "login-file" || kind === "login-namespace-ephemeral-key" || kind.startsWith("os-keyring-")) && process.platform !== "win32";
     const shellResult = shellProbe && request.input.find(item =>
       item.type === "function_call_output" && item.call_id === "private_home");
     if (shellResult) {
@@ -257,9 +267,15 @@ const server=createServer(async(req,res)=>{
       report = kind === "multi-cross" ? {...bad, findings:[firstClaim]} :
         kind === "multi-incomplete" ? {...good, review_completion:"incomplete"} : good;
     }
+    const privateHomeCommand = 'printf "%s\\n" "$HOME"';
+    // Managed sandboxes may supply their own transport. Check only for our
+    // operator-side listener and its distinctive bypass-list entry.
+    const shellCommand = proxyShell
+      ? `case "$HTTP_PROXY $http_proxy $NO_PROXY $no_proxy" in *127.0.0.1:${server.address().port}*|*autoreview-proxy-control.invalid*) exit 7 ;; esac\n${privateHomeCommand}`
+      : privateHomeCommand;
     const msg=shellProbe && !shellResult ? {
       type: "function_call", id: "fc_home", name: "exec_command", call_id: "private_home",
-      arguments: JSON.stringify({cmd: 'printf "%s\\n" "$HOME"', login: false, yield_time_ms: 30000}),
+      arguments: JSON.stringify({cmd: shellCommand, login: false, yield_time_ms: 30000}),
     } : {type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
     const response={id:"resp_review",status:"completed"};
     res.writeHead(200,{"Content-Type":"text/event-stream"});
@@ -329,7 +345,7 @@ try {
     const [exe,...prefix]=entry;
     // The pinned gpt-5.5 catalog entry uses Responses and advertises hosted
     // search. Responses Lite models omit hosted tools even with search enabled.
-    const model = smoke || kind==="login-file-restricted" ? "gpt-5.5" : "gpt-6.1-sol";
+    const model = smoke || kind==="login-file-restricted" || kind.startsWith("login-file-proxy-") ? "gpt-5.5" : "gpt-6.1-sol";
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model",model]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd,env:{...env,...overrides},detached:terminalGroup,stdio:["ignore","pipe","pipe"]});
@@ -398,7 +414,8 @@ try {
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
-  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests,shim});
+  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests,shim,
+    proxyUrl:"http://fixture-user:fixture-proxy-token@127.0.0.1:"+server.address().port});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
