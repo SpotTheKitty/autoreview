@@ -261,7 +261,7 @@ jobs:
           join_rust_tests
           # Both checks read the built binary. The guests use private repositories
           # and need neither the installed packages nor the Cargo intermediates.
-          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == X64 ]]; then
+          if [[ "$RUNNER_OS" == macOS ]]; then
             echo "posix_guest_started=true" >> "$GITHUB_OUTPUT"
             timed posix-guests bash scripts/check-posix-guests.sh serial &
             guest_pid=$!
@@ -396,7 +396,7 @@ jobs:
             echo "Recorded POSIX guest exit=${GUEST_EXIT:-missing}"
             [[ "$GUEST_EXIT" == 0 ]]
           else
-            # Also covers an Intel setup failure before package qualification.
+            # Also covers a macOS setup failure before package qualification.
             bash scripts/check-posix-guests.sh parallel
           fi
       - name: Measure near-limit handoff RSS and elapsed time
