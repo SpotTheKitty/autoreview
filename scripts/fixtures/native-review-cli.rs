@@ -301,11 +301,15 @@ fn main() {
         assert!(!private.join("config.toml").exists());
     }
     assert!(env::var_os("AUTOREVIEW_UNRELATED_SECRET").is_none());
-    assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| {
-        ["python", "python3", "python.exe", "python3.exe"]
-            .iter()
-            .all(|p| !d.join(p).exists())
-    }));
+    // v0.12.0 appends system directories to its reviewer's PATH. All native
+    // launches must preserve the Python-free environment supplied by the test.
+    if behavior != "access-explicit-reference" {
+        assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| {
+            ["python", "python3", "python.exe", "python3.exe"]
+                .iter()
+                .all(|p| !d.join(p).exists())
+        }));
+    }
     if behavior == "clean" {
         // Exec can advertise cached search even if the root CLI flag is lost.
         assert!(args.iter().take_while(|a| *a != "exec").any(|a| a == "--search"));

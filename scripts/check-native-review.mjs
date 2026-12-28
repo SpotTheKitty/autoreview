@@ -174,7 +174,7 @@ const server=createServer(async(req,res)=>{
         assert.equal(existsSync(join(stageRoot,"retry","engine-stage.json")),false,"first attempt was prematurely published");
       }
       attemptedModels.push(chosen);
-      if(chosen==="gpt-6.2-sol") {
+      if(attemptedModels.length===1) {
         if(kind==="access-mutated") writeFileSync(filename,"changed between reviewer attempts\n");
         const message=kind==="access-credential" ? "invalid API key; do not have access to "+chosen :
           "The model "+chosen+" does not exist or you do not have access to it.";
@@ -489,7 +489,7 @@ try {
     }
     console.log(JSON.stringify({codex_progress_before_response:true,first_stage:win?"unsupported":"returned"}));
   };
-  const checkRetryStage = async () => {
+  const checkModelRetries = async () => {
     const stage=stageArgs("retry");
     attemptedModels.length=0;
     const run=await review("access-retry",[...stage,"--codex-speed","flex","--no-web-search","--expect-findings"]);
@@ -499,6 +499,48 @@ try {
     assert.equal(run.status.status,"findings");
     const observed=checkStage(stage,"returned");
     if(observed) assert.ok(!observed.stdout_text_read && observed.stderr_text_read);
+
+    const launchers = [directEntry];
+    const released = releases.indexOf("v0.12.0");
+    if (released >= 0) {
+      // Invoke the tagged helper by absolute path without changing the
+      // operator PATH used by the native comparison.
+      const python = execFileSync(process.env.PYTHON || (win ? "python" : "python3"),
+        ["-I", "-c", "import sys; print(sys.executable)"], {encoding: "utf8"}).trim();
+      launchers.unshift([python, "-I", "-B", resolve(oracles[released])]);
+    }
+    for (const launcher of launchers) {
+      for (const [primary, fallback] of [
+        ["gpt-6.1-sol", "gpt-6-sol"],
+        ["gpt-6-sol", "gpt-6-luna"],
+        ["gpt-5.6-sol", "gpt-5.6-terra"],
+        ["gpt-6.1-sol", null],
+      ]) {
+        attemptedModels.length = 0;
+        const args = ["--model", primary, "--no-web-search", "--expect-findings"];
+        if (!fallback) args.push("--codex-no-fallback");
+        const prior = readFileSync(jsonPath);
+        const kind = launcher === directEntry ? "access-explicit" : "access-explicit-reference";
+        rmSync(statusPath, {force: true});
+        const result = await review(kind, args, false, undefined, repo, {}, launcher);
+        assert.deepEqual(attemptedModels, fallback ? [primary, fallback] : [primary], result.diagnostic);
+        assert.equal(result.status?.status, fallback ? "findings" : "reviewer_unavailable", result.diagnostic);
+        assert.equal(result.status.report_produced, Boolean(fallback), result.diagnostic);
+        assert.equal(result.code, fallback ? 0 : 1, result.diagnostic);
+        if (fallback) {
+          assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location,
+            {file_path: "discount.js", line: 3});
+        } else {
+          assert.deepEqual(readFileSync(jsonPath), prior);
+        }
+      }
+      console.log(JSON.stringify({
+        codex_model_selection: launcher === directEntry ? "native" : "v0.12.0",
+        explicit_fallback_pairs: 3,
+        disabled_fallback_requests: 1,
+        previous_report_preserved: true,
+      }));
+    }
   };
   async function checkStalledDisplay() {
     const args=stageArgs("unread");
@@ -516,7 +558,7 @@ try {
   if (sparseOnly) { await checkSparse(); } else if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
-    await checkRetryStage();
+    await checkModelRetries();
     await checkStalledDisplay();
     for (const kind of ["timeout","interrupt","auth-terminal"]) {
       const args=stageArgs(kind);
@@ -714,7 +756,7 @@ try {
   assert.deepEqual(readFileSync(jsonPath),scoped);
   rmSync(join(repo,"excluded.js"));
   rmSync(join(repo,"instructions.txt"));
-  await checkRetryStage();
+  await checkModelRetries();
   for (const [kind,args,expected,status] of [
     ["access-disabled",["--codex-no-fallback"],["gpt-6.2-sol"],"reviewer_unavailable"],
     ["access-credential",[],["gpt-6.2-sol"],"reviewer_unavailable"],
