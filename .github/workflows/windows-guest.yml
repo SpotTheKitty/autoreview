@@ -27,7 +27,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
-                (inputs.suite == 'components-c' && 'cb77c0b7b5f0287551c9528592754dca73d5f346') ||
+                (inputs.suite == 'components-c' && '917e6704fe5e04f9544c702fd46689c1b56cd151') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
@@ -357,20 +357,48 @@ jobs:
             $e2ePath = 'src/commands/agent-exec-sandbox-interrupt.windows.e2e.test.ts'
             $e2eTitle = 'waits for slow sandbox disposal after attached Ctrl+C on Windows'
             $e2eReport = Join-Path $env:RUNNER_TEMP 'mxc-windows-components-c-e2e.json'
-            if (Test-Path -LiteralPath $e2eReport) { throw 'E2E report must be fresh.' }
+            $e2eLog = Join-Path $env:RUNNER_TEMP 'mxc-windows-components-c-e2e.log'
+            if ((Test-Path -LiteralPath $e2eReport) -or (Test-Path -LiteralPath $e2eLog)) { throw 'E2E report and log must be fresh.' }
             # The unnamed E2E project requires its own native JSON report. Its
             # canonical preparation builds the real CLI once, before the 180s case.
-            pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport"
-            if ($LASTEXITCODE -ne 0) { throw 'Windows Ctrl+C E2E failed.' }
+            $nativePreference = $PSNativeCommandUseErrorActionPreference
+            try {
+              $PSNativeCommandUseErrorActionPreference = $false
+              pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport" 2>&1 |
+                Tee-Object -FilePath $e2eLog
+              $e2eExit = $LASTEXITCODE
+            } finally {
+              $PSNativeCommandUseErrorActionPreference = $nativePreference
+            }
+            # A completed failed case still permits the independent components.
+            # Preparation refusal has no fresh case report and must stop here.
+            if (!(Test-Path -LiteralPath $e2eReport -PathType Leaf)) { throw 'Windows Ctrl+C E2E did not produce a case report.' }
             if ((Get-Item -LiteralPath $e2eReport).Length -gt 2MB) { throw 'Unexpectedly large E2E report.' }
             $e2e = Get-Content -Raw -LiteralPath $e2eReport | ConvertFrom-Json
             $e2eCases = @($e2e.testResults | ForEach-Object { $_.assertionResults })
-            if (!$e2e.success -or $e2e.numTotalTests -ne 1 -or $e2e.numPassedTests -ne 1 -or
+            $e2eFailed = $e2eExit -ne 0 -and !$e2e.success -and $e2e.numTotalTests -eq 1 -and $e2e.numPassedTests -eq 0 -and
+                $e2e.numPendingTests -eq 0 -and $e2e.numFailedTests -eq 1 -and $e2e.numTodoTests -eq 0 -and
+                $e2e.testResults.Count -eq 1 -and $e2e.testResults[0].status -ceq 'failed' -and
+                $e2e.testResults[0].name.Replace('\', '/').EndsWith("/$e2ePath") -and
+                $e2eCases.Count -eq 1 -and $e2eCases[0].title -ceq $e2eTitle -and $e2eCases[0].status -ceq 'failed'
+            if (!$e2eFailed -and ($e2eExit -ne 0 -or !$e2e.success -or $e2e.numTotalTests -ne 1 -or $e2e.numPassedTests -ne 1 -or
                 $e2e.numPendingTests -ne 0 -or $e2e.numFailedTests -ne 0 -or $e2e.numTodoTests -ne 0 -or
                 $e2e.testResults.Count -ne 1 -or $e2e.testResults[0].status -cne 'passed' -or
                 !$e2e.testResults[0].name.Replace('\', '/').EndsWith("/$e2ePath") -or
-                $e2eCases.Count -ne 1 -or $e2eCases[0].title -cne $e2eTitle -or $e2eCases[0].status -cne 'passed') {
-              throw 'Expected exactly the native Windows Ctrl+C E2E to pass without skips.'
+                $e2eCases.Count -ne 1 -or $e2eCases[0].title -cne $e2eTitle -or $e2eCases[0].status -cne 'passed')) {
+              throw 'Expected exactly one completed Windows Ctrl+C E2E case without skips.'
+            }
+            if ($e2eFailed) {
+              # A failed hook can also create a failed assertion. This source-owned
+              # receipt proves the case reached its final directory-removal check.
+              if ((Get-Item -LiteralPath $e2eLog).Length -gt 2MB) { throw 'Unexpectedly large E2E log.' }
+              $output = [regex]::Replace((Get-Content -Raw -LiteralPath $e2eLog), '\x1B\[[0-?]*[ -/]*[@-~]', '')
+              $markers = [regex]::Matches($output, '(?m)^\[agent-exec-cleanup-receipt\] (\{[^\r\n]*\})\r?$')
+              if ($markers.Count -ne 1 -or $markers[0].Groups[1].Value.Length -gt 16KB) {
+                throw 'Failed E2E did not produce exactly one bounded post-body cleanup receipt.'
+              }
+              $cleanup = $markers[0].Groups[1].Value | ConvertFrom-Json
+              if ($cleanup.version -ne 1) { throw 'Unexpected post-body cleanup receipt version.' }
             }
             $componentPaths = @($testPaths | Where-Object { $_ -cne $e2ePath })
           }
@@ -387,6 +415,30 @@ jobs:
                 @($componentCases | Where-Object { $_.status -ceq 'skipped' }).Count -ne 11 -or
                 @($result.testResults | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
               throw 'Expected 14 native component passes and 11 declared POSIX skips.'
+            }
+            if ($e2eFailed) {
+              foreach ($target in $componentPaths) {
+                if (@($result.testResults | Where-Object { $_.name.Replace('\', '/').EndsWith("/$target") }).Count -ne 1) {
+                  throw "Missing exact Windows component file: $target"
+                }
+              }
+              $componentTitles = @($required | Where-Object { $_ -cne $e2eTitle }) + @($posixOnly)
+              if ($componentTitles.Count -ne 25 -or @($componentTitles | Sort-Object -Unique).Count -ne 25) {
+                throw 'The independent component title set changed.'
+              }
+              foreach ($title in $componentTitles) {
+                $matchingCases = @($componentCases | Where-Object { $_.title -ceq $title })
+                $status = if ($required -ccontains $title) { 'passed' } else { 'skipped' }
+                if ($matchingCases.Count -ne 1 -or $matchingCases[0].status -cne $status) {
+                  throw "Unexpected Windows component assertion: $title"
+                }
+              }
+              $partial = @{
+                schema = 'windows-cli-components-after-e2e-failure-v1'; host = (git rev-parse HEAD)
+                e2eFailed = 1; componentPassed = 14; posixSkipped = 11
+              } | ConvertTo-Json -Compress
+              Write-Output "[windows-cli-components-partial] $partial"
+              throw "Windows Ctrl+C E2E failed (exit $e2eExit); the 25 independent components were verified."
             }
             $result = [pscustomobject]@{
               success = $true
