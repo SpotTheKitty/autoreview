@@ -175,7 +175,7 @@ fn reviews_an_explicit_non_main_branch_base() {
     let prompt = pass["prompt"].as_str().unwrap();
     assert!(prompt.contains("Branch: detached HEAD\n"));
     assert!(prompt.contains("Review this pass alone. No checkout or questions"));
-    assert!(prompt.contains("Unsupported or unfinished: incomplete"));
+    assert!(prompt.contains("Unsupported/unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
     assert_eq!(guest.finish(0)["status"]["report_produced"], true);
@@ -404,12 +404,12 @@ fn binds_consecutive_passes_to_one_run_and_one_admitted_model() {
                 "Review this pass alone",
                 "likelihood/impact vs fix cost",
                 "Smallest changed repo file:line",
-                "verified raw-parent patch",
+                "Only commit/author blame needs a verified raw-parent patch",
                 "No project runs or nested reviews",
                 "No checkout or questions",
-                "Read-only tools",
-                "Unsupported or unfinished: incomplete",
-                "uncertainty in overall_explanation",
+                "Read-only. Check external contracts",
+                "Unsupported/unfinished: incomplete",
+                "Uncertainty in overall_explanation",
                 "Check both files.",
             ] {
                 assert!(prompt.contains(instruction), "{instruction}");
