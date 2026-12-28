@@ -28,7 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && '5ef4c8774678675629e343a9f69c08dfb50ddb78') ||
-                (inputs.suite == 'broker-retirement' && 'b64ff882908dbc9923e5c859030ffed449012649') ||
+                (inputs.suite == 'broker-retirement' && 'ce5304370ba893b5d88ad0ec8cf164c97fd7c2f1') ||
                 (inputs.suite == 'capture-holder' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
@@ -717,7 +717,7 @@ jobs:
             throw 'Native Windows 11 ARM64 and the pinned ARM64 Node are required.'
           }
           $head = (git rev-parse HEAD).Trim()
-          if ($head -cne 'b64ff882908dbc9923e5c859030ffed449012649') {
+          if ($head -cne 'ce5304370ba893b5d88ad0ec8cf164c97fd7c2f1') {
             throw 'The production broker source revision does not match.'
           }
           $brokerReport = Join-Path $env:RUNNER_TEMP 'windows-production-broker.json'
@@ -727,16 +727,14 @@ jobs:
           }
           $brokerFilter = '^(?:keeps the temporary agent state under CLI custody through (?:external-sibling|inside-sibling|stalled(?:-interrupt)?)|completes embedded execution when its allocated state has already been removed)$'
           $addonFilter = '^retains a loaded addon token after completed source and cache close until host exit$'
-          node scripts/run-vitest.mjs src/commands/agent-exec-broker-retirement.test.ts --testNamePattern $brokerFilter --reporter=verbose --reporter=json "--outputFile=$brokerReport"
-          if ($LASTEXITCODE -ne 0) { throw 'Production broker retirement tests failed.' }
-          node scripts/run-vitest.mjs src/plugins/plugin-source-capture-directory.test.ts --testNamePattern $addonFilter --reporter=verbose --reporter=json "--outputFile=$addonReport"
-          if ($LASTEXITCODE -ne 0) { throw 'Production loaded-addon retirement test failed.' }
           $validate = @'
           import assert from 'node:assert/strict';
           import fs from 'node:fs';
-          const [host, ...reports] = process.argv.slice(1);
+          const [host, index, exit, report] = process.argv.slice(1);
+          assert.equal(process.argv.slice(1).length, 4);
           assert.match(host, /^[a-f0-9]{40}$/);
-          assert.equal(reports.length, 2);
+          assert(['0', '1'].includes(index));
+          assert(['0', '1'].includes(exit));
           const specs = [
             {
               file: 'src/commands/agent-exec-broker-retirement.test.ts', notSelected: 3,
@@ -751,43 +749,74 @@ jobs:
               titles: ['retains a loaded addon token after completed source and cache close until host exit'],
             },
           ];
-          const files = specs.map((spec, index) => {
-            const stat = fs.lstatSync(reports[index]);
-            assert(stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= 2 * 1024 * 1024);
-            const result = JSON.parse(fs.readFileSync(reports[index], 'utf8'));
-            const total = spec.titles.length + spec.notSelected;
-            assert.equal(result.success, true);
-            assert.equal(result.numTotalTests, total);
-            assert.equal(result.numPassedTests, spec.titles.length);
-            assert.equal(result.numPendingTests, spec.notSelected);
-            assert.equal(result.numFailedTests, 0);
-            assert.equal(result.numTodoTests, 0);
-            assert.equal(result.testResults.length, 1);
-            const suite = result.testResults[0];
-            assert.equal(suite.status, 'passed');
-            assert(suite.name.replaceAll('\\', '/').endsWith('/' + spec.file));
-            const cases = suite.assertionResults;
-            assert.equal(cases.length, total);
-            assert.equal(new Set(cases.map(test => test.title)).size, total);
-            for (const title of spec.titles) {
-              const matches = cases.filter(test => test.title === title);
-              assert.equal(matches.length, 1);
-              assert.equal(matches[0].status, 'passed');
-            }
-            for (const test of cases) {
-              assert.equal(test.status, spec.titles.includes(test.title) ? 'passed' : 'skipped');
-            }
-            return { file: spec.file, selectedPassed: spec.titles.length, selectedSkipped: 0,
-              notSelected: spec.notSelected, passedTitles: spec.titles };
+          const spec = specs[Number(index)];
+          const stat = fs.lstatSync(report);
+          assert(stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= 2 * 1024 * 1024);
+          const result = JSON.parse(fs.readFileSync(report, 'utf8'));
+          const total = spec.titles.length + spec.notSelected;
+          assert.equal(result.numTotalTests, total);
+          assert.equal(result.numPendingTests, spec.notSelected);
+          assert.equal(result.numTodoTests, 0);
+          assert.equal(result.testResults.length, 1);
+          const suite = result.testResults[0];
+          assert(suite.name.replaceAll('\\', '/').endsWith('/' + spec.file));
+          const cases = suite.assertionResults;
+          assert.equal(cases.length, total);
+          assert.equal(new Set(cases.map(test => test.title)).size, total);
+          const selected = spec.titles.map(title => {
+            const matches = cases.filter(test => test.title === title);
+            assert.equal(matches.length, 1);
+            assert(['passed', 'failed'].includes(matches[0].status));
+            return { title, status: matches[0].status };
           });
-          console.log('[windows-broker-retirement] ' + JSON.stringify({
-            schema: 'windows-broker-retirement-v1', host, node: process.version,
-            platform: process.platform, arch: process.arch,
-            selectedPassed: 6, selectedSkipped: 0, notSelected: 39, files,
+          for (const test of cases) {
+            if (!spec.titles.includes(test.title)) assert.equal(test.status, 'skipped');
+          }
+          const passed = selected.filter(test => test.status === 'passed').length;
+          const failed = selected.length - passed;
+          assert.equal(result.numPassedTests, passed);
+          assert.equal(result.numFailedTests, failed);
+          assert.equal(result.success, failed === 0);
+          assert.equal(suite.status, failed === 0 ? 'passed' : 'failed');
+          assert.equal(Number(exit), failed === 0 ? 0 : 1);
+          console.log(JSON.stringify({
+            file: spec.file, host, nativeExit: Number(exit), selectedPassed: passed,
+            selectedFailed: failed, selectedSkipped: 0, notSelected: spec.notSelected, cases: selected,
           }));
           '@
-          node --input-type=module -e $validate $head $brokerReport $addonReport
+          $nativePreference = $PSNativeCommandUseErrorActionPreference
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            node scripts/run-vitest.mjs src/commands/agent-exec-broker-retirement.test.ts --testNamePattern $brokerFilter --reporter=verbose --reporter=json "--outputFile=$brokerReport"
+            $brokerExit = $LASTEXITCODE
+          } finally { $PSNativeCommandUseErrorActionPreference = $nativePreference }
+          # Only a fresh, complete case report admits the independent second file.
+          # A preparation failure or inconsistent native exit still stops here.
+          $brokerJson = node --input-type=module -e $validate $head 0 $brokerExit $brokerReport
           if ($LASTEXITCODE -ne 0) { throw 'Production broker report validation failed.' }
+          $broker = $brokerJson | ConvertFrom-Json
+          Write-Output "[windows-broker-retirement-file] $brokerJson"
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            node scripts/run-vitest.mjs src/plugins/plugin-source-capture-directory.test.ts --testNamePattern $addonFilter --reporter=verbose --reporter=json "--outputFile=$addonReport"
+            $addonExit = $LASTEXITCODE
+          } finally { $PSNativeCommandUseErrorActionPreference = $nativePreference }
+          $addonJson = node --input-type=module -e $validate $head 1 $addonExit $addonReport
+          if ($LASTEXITCODE -ne 0) { throw 'Production loaded-addon report validation failed.' }
+          $addon = $addonJson | ConvertFrom-Json
+          Write-Output "[windows-broker-retirement-file] $addonJson"
+          $receipt = @{
+            schema = 'windows-broker-retirement-v1'; host = $head
+            selectedPassed = $broker.selectedPassed + $addon.selectedPassed
+            selectedFailed = $broker.selectedFailed + $addon.selectedFailed
+            selectedSkipped = 0; notSelected = 39; files = @($broker, $addon)
+          }
+          if ($receipt.selectedFailed -ne 0 -or $receipt.selectedPassed -ne 6) {
+            $receipt.schema = 'windows-broker-retirement-partial-v1'
+            Write-Output ('[windows-broker-retirement-partial] ' + ($receipt | ConvertTo-Json -Depth 6 -Compress))
+            throw 'Selected production broker/addon tests failed; both file outcomes were recorded.'
+          }
+          Write-Output ('[windows-broker-retirement] ' + ($receipt | ConvertTo-Json -Depth 6 -Compress))
           'Passed all 6 selected production broker/addon cases; 39 other cases were not selected.' >> $env:GITHUB_STEP_SUMMARY
       - name: Verify the selected Git for Windows installation
         if: ${{ !cancelled() && (inputs.suite == 'git-runtime' || inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git') }}
