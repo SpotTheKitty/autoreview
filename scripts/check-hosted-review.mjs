@@ -31,8 +31,12 @@ try {
   env[key] = process.env[key] || (engine === "codex" ? process.env.OPENAI_API_KEY : "");
   assert.ok(env[key],"selected engine needs an explicit API identity for this hosted fixture");
   const report = join(root,"report.json"), status = join(root,"status.json");
+  const engineTimeoutSeconds = 90;
+  // OpenClaw's two config reads and inference each own an engine timeout. The outer
+  // guard also covers its version and help probes (45s) and capture and cleanup (15s).
+  const watchdogMs = (3 * engineTimeoutSeconds + 45 + 15) * 1000;
   const args = ["--mode","commit","--commit","HEAD","--engine",engine,"--"+engine+"-bin",cli,
-    "--model",model,"--max-prompt-bytes","12000","--max-review-passes","1","--engine-timeout-seconds","90",
+    "--model",model,"--max-prompt-bytes","12000","--max-review-passes","1","--engine-timeout-seconds",String(engineTimeoutSeconds),
     "--max-priority","P3","--expect-findings","--json-output",report,"--status-output",status];
   if (engine === "openclaw") {
     assert.ok(model.startsWith("openai/"),"hosted OpenClaw fixture uses the selected OpenAI identity");
@@ -44,13 +48,19 @@ try {
   if (engine === "codex") args.push("--codex-no-fallback");
   if (engine === "claude") args.push("--no-tools","--no-web-search");
   const start = performance.now();
-  const run = spawnSync(binary,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:105000});
-  if (run.error) throw Error("hosted native review failed to complete: " + run.error.code);
+  const run = spawnSync(binary,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:watchdogMs});
+  if (run.error) {
+    const elapsedMs = Math.round(performance.now()-start);
+    throw Error(`hosted ${engine} did not complete: ${run.error.code} after ${elapsedMs} ms`);
+  }
   // Print only the selected identity, sanitized terminal facts and the expected
   // fixture location. Keep provider text and environment out of the receipt.
   let terminal;
   try {terminal = JSON.parse(readFileSync(status));} catch {throw Error("hosted native review did not publish a status, exit " + run.status);}
-  if (run.status !== 0) throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}`);
+  if (run.status !== 0) {
+    throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}` +
+      `, reviewer exit ${terminal.reviewer_exit_code}, timed out ${terminal.timed_out}`);
+  }
   assert.equal(terminal.status,"findings"); assert.equal(terminal.report_produced,true);
   if (engine === "openclaw") assert.deepEqual(terminal.effective_models,[model]);
   const result = JSON.parse(readFileSync(report));
