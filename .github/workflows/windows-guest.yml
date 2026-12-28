@@ -7,18 +7,19 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, broker-retirement, capture-holder, capture-upgrade, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
+        options: [command, duplex, protected-skill, components, components-c, broker-retirement, capture-holder, capture-upgrade, capture-ownership, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
 
 permissions:
   contents: read
 
 jobs:
   capture-upgrade:
-    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && inputs.suite == 'capture-upgrade'
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && (inputs.suite == 'capture-upgrade' || inputs.suite == 'capture-ownership')
     runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.suite == 'capture-upgrade'
         with:
           path: qualification
           persist-credentials: false
@@ -27,6 +28,7 @@ jobs:
             /scripts/fixtures/capture-upgrade.mjs
           sparse-checkout-cone-mode: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.suite == 'capture-upgrade'
         with:
           repository: openclaw/openclaw
           ref: 4c846a0888237bb5d255af8c4f21b62acf30b82e # v2026.12.22
@@ -48,15 +50,15 @@ jobs:
           package-manager-file: candidate/package.json
           node-version: 24.24.0
           cache-mode: "off"
-      - name: Install each frozen source runtime
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          foreach ($tree in @('tagged','candidate')) {
-            pnpm --dir $tree --filter 'openclaw...' install --frozen-lockfile --ignore-scripts
-          }
+      - name: Install the tagged runtime
+        if: inputs.suite == 'capture-upgrade'
+        run: pnpm --dir tagged --filter 'openclaw...' install --frozen-lockfile --ignore-scripts
+      - name: Install the candidate runtime and compiled test worker dependencies
+        run: >-
+          pnpm --dir candidate --filter 'openclaw...' --filter '@openclaw/code-mode-quickjs...'
+          --filter '@openclaw/memory-lancedb...' install --frozen-lockfile --ignore-scripts
       - name: Reopen the tagged installation on Windows
+        if: inputs.suite == 'capture-upgrade'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -69,7 +71,7 @@ jobs:
         working-directory: candidate
         run: node scripts/run-vitest.mjs src/plugins/plugin-native-generation-output.test.ts src/plugins/plugin-metadata-state-worker.test.ts --maxWorkers=1
   mxc:
-    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && inputs.suite != 'capture-upgrade'
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' && inputs.suite != 'capture-upgrade' && inputs.suite != 'capture-ownership'
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
