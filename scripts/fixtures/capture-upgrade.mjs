@@ -1,0 +1,203 @@
+// Run from the pinned OpenClaw source checkout through its own TypeScript loader.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [phase, root] = process.argv.slice(2);
+assert.equal(path.dirname(process.env.OPENCLAW_STATE_DIR), root);
+assert.equal(process.env.HOME, path.join(root, "profile"));
+assert.equal(fs.realpathSync.native(root), root);
+const load = (module) => import(pathToFileURL(path.resolve("src", module + ".ts")).href);
+const { createPluginCache, withPluginCache } = await load("plugins/plugin-cache");
+const { preparePluginNativeAdmissions, settlePluginNativeAdmissions } = await load("plugins/plugin-native-admission-state");
+const { createPluginNativeAdmission } = await load("plugins/plugin-native-admission");
+const { withPluginSourceAdmissionPublisher } = await load("plugins/plugin-source-admission-context");
+const { createPluginSourceAdmissionPublisher } = await load("plugins/plugin-source-admission-store");
+const { withPluginSourceCaptureStorage } = await load("plugins/plugin-source-capture-context");
+const { retainPluginSourceCaptureInstance } = await load("plugins/plugin-source-capture-directory");
+const { readCurrentInstalledPluginIndex } = await load("plugins/installed-plugin-index-store");
+const { refreshPersistedInstalledPluginIndex } = await load("plugins/installed-plugin-index-store-write");
+const { recordPluginCandidateInstallOwner } = await load("plugins/candidate-install-owner");
+const { closeOpenClawStateDatabaseAsync } = await load("state/openclaw-state-db");
+
+const id = "capture-upgrade-fixture";
+const notice = "operator-supplied neighboring companion\n";
+const memberBytes = (ordinal) => "synthetic native member " + ordinal + "\n";
+const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const first = "first.node";
+const second = "second.node";
+const third = "third.node";
+const recovery = /Reinstall the plugin from a clean source directory outside the configured capture storage/;
+
+const readIndex = stateDir => readCurrentInstalledPluginIndex({ stateDir, requireValidIfPresent: true });
+
+function locations(label, clean = false) {
+  const base = path.join(root, label);
+  const stateDir = path.join(base, "state");
+  const pkg = path.join(base, clean ? "clean-package" : "package");
+  return { stateDir, pkg, vendor: path.join(pkg, "vendor-data"), captures: path.join(stateDir, "tmp", "plugin-captures") };
+}
+
+async function install(site) {
+  const { stateDir, pkg } = site;
+  const source = path.join(pkg, "index.js");
+  const candidate = recordPluginCandidateInstallOwner({ idHint: id, source, rootDir: pkg, origin: "global" }, id);
+  await refreshPersistedInstalledPluginIndex({
+    stateDir, reason: "manual", candidates: [candidate],
+    installRecords: { [id]: { source: "path", sourcePath: pkg, installPath: pkg } },
+  });
+  const index = await readIndex(stateDir);
+  assert.equal(index?.plugins.length, 1);
+  assert.equal(index.plugins[0].rootDir, pkg);
+}
+
+async function seed(label) {
+  const site = locations(label);
+  fs.mkdirSync(site.vendor, { recursive: true });
+  fs.mkdirSync(path.dirname(site.captures), { recursive: true });
+  if (label !== "ordinary") fs.symlinkSync(site.vendor, site.captures, "junction");
+  fs.writeFileSync(path.join(site.vendor, "notice.txt"), notice);
+  fs.writeFileSync(path.join(site.pkg, "package.json"), JSON.stringify({ name: id }));
+  fs.writeFileSync(path.join(site.pkg, "openclaw.plugin.json"), JSON.stringify({ id, configSchema: { type: "object" } }));
+  fs.writeFileSync(path.join(site.pkg, "index.js"), "export default {};\n");
+  await install(site);
+  return site;
+}
+
+async function receipt(site, filename) {
+  const index = await readIndex(site.stateDir);
+  const records = index?.plugins.filter(p => p.pluginId === id);
+  assert.equal(records?.length, 1);
+  const admissions = records[0].sourceAdmissions;
+  const key = site.pkg + "\0";
+  assert.deepEqual(Object.keys(admissions ?? {}), [key]);
+  const saved = admissions[key];
+  const source = path.join(site.pkg, filename);
+  const artifact = saved.nativeArtifacts[source];
+  assert.ok(artifact);
+  assert.equal(fs.readFileSync(artifact.capturedPath, "utf8"), memberBytes(filename));
+  const namespace = saved.nativeNamespaces[artifact.namespace];
+  assert.ok(namespace && namespace.capturedRoot === artifact.namespace);
+  const generation = path.dirname(path.dirname(namespace.capturedRoot));
+  assert.equal(path.dirname(generation), fs.realpathSync.native(site.captures));
+  assert(fs.lstatSync(path.join(generation, "owner.sqlite")).isFile());
+  return { saved, namespace, generation, artifact };
+}
+
+async function capture(site, filename) {
+  const { stateDir, pkg } = site;
+  const source = path.join(pkg, filename);
+  fs.writeFileSync(source, memberBytes(filename), { flag: "wx" });
+  const index = await readIndex(stateDir);
+  assert.equal(index?.plugins[0]?.rootDir, pkg);
+  const publish = createPluginSourceAdmissionPublisher({ stateDir });
+  assert.equal(typeof publish, "function");
+  const instance = retainPluginSourceCaptureInstance(stateDir, "state");
+  const cache = createPluginCache();
+  let acknowledgements = 0;
+  try {
+    const directory = instance.createDirectory("probe-");
+    await withPluginSourceCaptureStorage({ stateDir, placement: "state" }, () =>
+      withPluginCache(cache, () => withPluginSourceAdmissionPublisher(async (publication) => {
+        const acknowledged = await publish(publication);
+        assert.equal(acknowledged, true);
+        acknowledgements++;
+        return acknowledged;
+      }, async () => {
+        preparePluginNativeAdmissions(index, cache);
+        const admission = createPluginNativeAdmission(pkg, directory, undefined, undefined, instance.managedRoot);
+        const bytes = fs.readFileSync(source);
+        const digest = hash(bytes);
+        const member = admission.materialize(source, pkg, path.join(directory, filename), fs.statSync(source, { bigint: true }));
+        assert.ok(member);
+        member.record({ contentHash: digest, sizeBytes: bytes.length });
+        admission.finish({ sourceDigest: digest, signature: digest });
+        await settlePluginNativeAdmissions(cache);
+      })),
+    );
+    assert.equal(acknowledgements, 1);
+  } finally {
+    try { await cache[Symbol.asyncDispose](); } finally { await instance.releaseAsync(); }
+  }
+  return receipt(site, filename);
+}
+
+function assertNeighbor(site, namespace) {
+  const sentinel = path.join(site.vendor, "notice.txt");
+  assert.equal(fs.readFileSync(sentinel, "utf8"), notice);
+  const members = Object.entries(namespace.members).filter(([, m]) => m.source === fs.realpathSync.native(sentinel));
+  assert.equal(members.length, 1);
+  assert.equal(fs.readFileSync(path.join(namespace.capturedRoot, "content", members[0][0]), "utf8"), notice);
+}
+
+async function relocate(label, filename) {
+  const old = locations(label), clean = locations(label, true);
+  fs.mkdirSync(clean.vendor, { recursive: true });
+  for (const name of ["index.js", "package.json", "openclaw.plugin.json", "vendor-data/notice.txt"]) {
+    fs.copyFileSync(path.join(old.pkg, name), path.join(clean.pkg, name));
+  }
+  // Reinstall from the original clean package bytes. The installed index writer
+  // owns the change in installation identity and retention of admission facts.
+  await install(clean);
+  const result = await capture(clean, filename);
+  assertNeighbor(clean, result.namespace);
+  assert.equal(fs.readFileSync(path.join(old.vendor, "notice.txt"), "utf8"), notice);
+}
+
+async function qualify() {
+  if (phase === "seed-release") {
+    for (const label of ["ordinary", "redirected"]) {
+      const site = await seed(label);
+      const prior = await capture(site, first);
+      assert.equal(prior.namespace.redirectedGeneration, undefined);
+      assert.equal(fs.readFileSync(path.join(site.vendor, "notice.txt"), "utf8"), notice);
+    }
+    return { taggedIndexes: 2, legacyWitnessAbsent: true };
+  }
+  if (phase === "upgrade") {
+    const ordinary = locations("ordinary");
+    await receipt(ordinary, first);
+    const next = await capture(ordinary, second);
+    assertNeighbor(ordinary, next.namespace);
+    const redirected = locations("redirected");
+    const prior = await receipt(redirected, first);
+    assert.equal(prior.namespace.redirectedGeneration, undefined);
+    await assert.rejects(capture(redirected, second), recovery);
+    assert.deepEqual((await receipt(redirected, first)).saved, prior.saved);
+    await relocate("redirected", second);
+    assert.equal(fs.readFileSync(prior.artifact.capturedPath, "utf8"), memberBytes(first));
+    const current = await capture(await seed("superseded"), first);
+    assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
+    return { ordinaryReload: true, taggedRedirectedRefused: true, cleanReload: true };
+  }
+  const site = locations("superseded");
+  if (phase === "replace") {
+    const before = await receipt(site, first);
+    const current = await capture(site, second);
+    assert.equal(current.namespace.redirectedGeneration?.root, current.generation);
+    assert.notEqual(current.generation, before.generation);
+    assert(!Object.values(current.namespace.members).some(m => m.source.startsWith(before.generation + path.sep)));
+    assertNeighbor(site, current.namespace);
+    assert.equal(fs.readFileSync(before.artifact.capturedPath, "utf8"), memberBytes(first));
+    return {
+      witnessedReplacement: true, adjacentCompanionRetained: true,
+      firstMember: path.relative(root, before.artifact.capturedPath),
+    };
+  }
+  assert.equal(phase, "superseded");
+  const before = await receipt(site, second);
+  assert.equal(before.namespace.redirectedGeneration?.root, before.generation);
+  await assert.rejects(capture(site, third), recovery);
+  assert.deepEqual((await receipt(site, second)).saved, before.saved);
+  await relocate("superseded", third);
+  assert.equal(fs.readFileSync(before.artifact.capturedPath, "utf8"), memberBytes(second));
+  return { supersededRefused: true, cleanReload: true, priorPreserved: true };
+}
+
+try {
+  console.log("[capture-phase] " + JSON.stringify({ phase, ...await qualify() }));
+} finally {
+  await closeOpenClawStateDatabaseAsync();
+}
