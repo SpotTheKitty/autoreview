@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Review prompts identify Auto Review as the owner of Git scope verification, so reviewers can assess captured evidence from an isolated workspace.
+
 * Local reviews honor the repository's `core.bigFileThreshold` when deciding whether a changed file can be reviewed as text.
 * Isolated Codex reviews share the operator's file login lock so concurrent reviews and account updates serialize credential writes.
 

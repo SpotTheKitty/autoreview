@@ -171,12 +171,10 @@ fn reviews_an_explicit_non_main_branch_base() {
         &["--mode", "branch", "--base", "maintenance-base"],
     );
     let pass = guest.pass(1);
-    assert!(
-        pass["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("+export const changed = true;")
-    );
+    let prompt = pass["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Assess supplied evidence even without a checkout"));
+    assert!(prompt.contains("incomplete if the evidence cannot support an assessment"));
+    assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
     assert_eq!(guest.finish(0)["status"]["report_produced"], true);
 }
