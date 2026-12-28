@@ -62,10 +62,12 @@ try {
   writeFileSync(join(repo,"x.js"),"export default 1;\n");
   writeFileSync(join(repo,"context.md"),"base evidence\n");
   git("add","."); git("commit","-qm","base");
+  const base = git("rev-parse","HEAD");
   git("update-ref","refs/remotes/origin/main","HEAD");
   git("update-ref","refs/remotes/origin/release","HEAD");
   git("switch","-qc","fixture");
   writeFileSync(join(repo,"x.js"),"export default 2;\n"); git("commit","-qam","candidate");
+  const head = git("rev-parse","HEAD");
   git("config","diff.algorithm","histogram");
   git("worktree","add","-q","--detach",join(repo,"child"),"HEAD");
   writeFileSync(join(repo,"child","independent.txt"),"child-only content\n");
@@ -75,7 +77,7 @@ try {
       git("update-ref","refs/remotes/origin/main","HEAD");
     }
     const outcome = await exercise(route, ["--engine-timeout-seconds","2.5"], async (request,reply) => {
-      assert.match(request.prompt,/branch scope/);
+      assert.ok(request.prompt.startsWith(`branch merge-base ${base}..HEAD ${head}.`), "guest review must bind the selected branch range");
       assert.match(request.prompt,/export default 2/);
       assert.ok(!request.prompt.includes("child-only content"));
       assert.equal(request.engine_timeout_seconds,2.5);

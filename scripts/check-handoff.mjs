@@ -53,7 +53,7 @@ async function review(base, scenario, producer, submitter, label) {
   const statusPath = join(parent, "status.json");
   const advisory=join(parent,"preflight.md");
   const preflight=scenario.preflight ? ["--preflight-output",advisory,"--preflight-repo","example/repo"] : [];
-  const scope=scenario.auto ? [] : ["--mode","branch","--base",base];
+  const scope=scenario.localHead ? [] : ["--mode","branch","--base",base];
   const child = spawn(producer[0], [...producer.slice(1), ...scope,...preflight,
     "--engine", "openclaw", "--model", "fixture/reviewer", "--native-handoff", handoff,
     "--output", join(parent,"review.txt"), "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
@@ -85,7 +85,11 @@ async function review(base, scenario, producer, submitter, label) {
         assert.ok(!request.prompt.includes("uncommitted replacement policy"));
         assert.match(request.prompt, /blob=[a-f0-9]{40} mode=100644; context only/);
       }
-      if (scenario.auto) {assert.match(request.prompt,/local scope/);assert.match(request.prompt,/total >= 120/);}
+      if (scenario.localHead) {
+        const scope = `local base "${scenario.localHead}" -> index -> working tree (1 staged, 2 unstaged, 1 untracked)`;
+        assert.ok(request.prompt.startsWith(scope), "automatic review must bind the checkout HEAD and each changed layer");
+        assert.match(request.prompt, /total >= 120/);
+      }
       prompts.push(request.prompt_sha256);
       const last = pass === request.passes;
       const failed = last && scenario.name === "failed-final-pass";
@@ -204,7 +208,7 @@ try {
     assert.notEqual(proof.status,0);assert.equal(existsSync(advisory),false,proof.stderr);
     assert.equal(existsSync(join(root,"dirty-exchange")),false);
   }
-  const localCase = {name:"auto-local",auto:true,code:0,status:"scoped-clean",report:clean};
+  const localCase = {name:"auto-local",localHead:git("rev-parse","HEAD"),code:0,status:"scoped-clean",report:clean};
   // Only the staged version contains the defect; the working copy restores
   // the old threshold. Omitted mode must prepare the local review.
   writeFileSync(join(repo,"shipping.js"), "export const free = total => total >= 120;\n");
