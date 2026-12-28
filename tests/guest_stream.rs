@@ -173,9 +173,9 @@ fn reviews_an_explicit_non_main_branch_base() {
     );
     let pass = guest.pass(1);
     let prompt = pass["prompt"].as_str().unwrap();
-    assert!(prompt.contains("Branch at capture: detached HEAD\n"));
-    assert!(prompt.contains("Assess supplied evidence even without a checkout"));
-    assert!(prompt.contains("incomplete if the evidence cannot support an assessment"));
+    assert!(prompt.contains("Branch: detached HEAD\n"));
+    assert!(prompt.contains("Review this pass alone. No checkout or questions"));
+    assert!(prompt.contains("Unsupported or unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
     assert_eq!(guest.finish(0)["status"]["report_produced"], true);
@@ -396,15 +396,19 @@ fn binds_consecutive_passes_to_one_run_and_one_admitted_model() {
         assert_eq!(first["passes"], 2);
         guest.send(&response(&first, "selected", CLEAN));
         let second = guest.pass(2);
-        for pass in [&first, &second] {
+        for (ordinal, pass) in [1, 2].into_iter().zip([&first, &second]) {
             let prompt = pass["prompt"].as_str().unwrap();
+            assert!(prompt.contains(&format!("Pass {ordinal:04}/0002.\n")));
             for instruction in [
-                r#"Branch at capture: "scope/note-\u2603""#,
-                "likelihood and impact vs fix cost",
-                "Only changed paths qualify",
-                "verified raw-parent patch evidence",
-                "project code execution or nested reviews",
-                "without questions",
+                r#"Branch: "scope/note-\u2603""#,
+                "Review this pass alone",
+                "likelihood/impact vs fix cost",
+                "Smallest changed repo file:line",
+                "verified raw-parent patch",
+                "No project runs or nested reviews",
+                "No checkout or questions",
+                "Read-only tools",
+                "Unsupported or unfinished: incomplete",
                 "uncertainty in overall_explanation",
                 "Check both files.",
             ] {

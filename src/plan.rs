@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, io};
 
 pub const CAPTURE_LIMIT: usize = 64 << 20;
-const PASS_HEADER_BYTES: usize =
-    "Pass 0000/0000. Review only the supplied changes. Other passes cover the rest.\n".len();
+const PASS_HEADER_BYTES: usize = "Pass 0000/0000.\n".len();
 
 #[derive(Debug)]
 struct Capacity {
@@ -61,10 +60,7 @@ fn pass_header(index: usize, total: usize) -> String {
     if total == 1 {
         String::new()
     } else {
-        format!(
-            "Pass {:04}/{total:04}. Review only the supplied changes. Other passes cover the rest.\n",
-            index + 1
-        )
+        format!("Pass {:04}/{total:04}.\n", index + 1)
     }
 }
 
