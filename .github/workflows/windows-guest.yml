@@ -27,7 +27,7 @@ jobs:
             ${{ (inputs.suite == 'duplex' && '6978bd1c8102666f105fdadbfc8bef17f15289e2') ||
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
-                (inputs.suite == 'components-c' && '45be2898b180db4cc973c185d21f76975643efe4') ||
+                (inputs.suite == 'components-c' && '11b5efb604de51b87f4c47e0043309998e1b1115') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
@@ -357,15 +357,13 @@ jobs:
             $e2ePath = 'src/commands/agent-exec-sandbox-interrupt.windows.e2e.test.ts'
             $e2eTitle = 'waits for slow sandbox disposal after attached Ctrl+C on Windows'
             $e2eReport = Join-Path $env:RUNNER_TEMP 'mxc-windows-components-c-e2e.json'
-            $e2eLog = Join-Path $env:RUNNER_TEMP 'mxc-windows-components-c-e2e.log'
-            if ((Test-Path -LiteralPath $e2eReport) -or (Test-Path -LiteralPath $e2eLog)) { throw 'E2E report and log must be fresh.' }
+            if (Test-Path -LiteralPath $e2eReport) { throw 'E2E report must be fresh.' }
             # The unnamed E2E project requires its own native JSON report. Its
             # canonical preparation builds the real CLI once, before the 180s case.
             $nativePreference = $PSNativeCommandUseErrorActionPreference
             try {
               $PSNativeCommandUseErrorActionPreference = $false
-              pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport" 2>&1 |
-                Tee-Object -FilePath $e2eLog
+              pnpm test $e2ePath -- --reporter=verbose --reporter=json "--outputFile=$e2eReport"
               $e2eExit = $LASTEXITCODE
             } finally {
               $PSNativeCommandUseErrorActionPreference = $nativePreference
@@ -388,17 +386,17 @@ jobs:
                 $e2eCases.Count -ne 1 -or $e2eCases[0].title -cne $e2eTitle -or $e2eCases[0].status -cne 'passed')) {
               throw 'Expected exactly one completed Windows Ctrl+C E2E case without skips.'
             }
-            if ($e2eFailed) {
-              # A failed hook can also create a failed assertion. This source-owned
-              # receipt proves the case reached its final directory-removal check.
-              if ((Get-Item -LiteralPath $e2eLog).Length -gt 2MB) { throw 'Unexpectedly large E2E log.' }
-              $output = [regex]::Replace((Get-Content -Raw -LiteralPath $e2eLog), '\x1B\[[0-?]*[ -/]*[@-~]', '')
-              $markers = [regex]::Matches($output, '(?m)^\[agent-exec-cleanup-receipt\] (\{[^\r\n]*\})\r?$')
-              if ($markers.Count -ne 1 -or $markers[0].Groups[1].Value.Length -gt 16KB) {
-                throw 'Failed E2E did not produce exactly one bounded post-body cleanup receipt.'
-              }
-              $cleanup = $markers[0].Groups[1].Value | ConvertFrom-Json
-              if ($cleanup.version -ne 1) { throw 'Unexpected post-body cleanup receipt version.' }
+            # The native report carries task metadata on both pass and failure.
+            # A missing diagnostic stays red but does not suppress independent tests.
+            $cleanup = $e2eCases[0].meta.agentExecCleanup
+            $cleanupJson = $cleanup | ConvertTo-Json -Depth 10 -Compress
+            $cleanupValid = $cleanup -is [pscustomobject] -and $cleanup.version -eq 1 -and
+                $cleanupJson.Length -le 16KB -and $cleanup.events -is [array] -and $cleanup.events.Count -le 32 -and
+                $cleanup.truncated -is [bool] -and $cleanup.remaining.status -cin @('absent', 'present', 'changed', 'unverified')
+            if ($cleanupValid) {
+              Write-Output "[agent-exec-cleanup-receipt] $cleanupJson"
+            } else {
+              Write-Output '[windows-cli-components-diagnostic] Missing or invalid cleanup metadata.'
             }
             $componentPaths = @($testPaths | Where-Object { $_ -cne $e2ePath })
           }
@@ -416,7 +414,7 @@ jobs:
                 @($result.testResults | Where-Object { $_.status -cne 'passed' }).Count -ne 0) {
               throw 'Expected 14 native component passes and 11 declared POSIX skips.'
             }
-            if ($e2eFailed) {
+            if ($e2eFailed -or !$cleanupValid) {
               foreach ($target in $componentPaths) {
                 if (@($result.testResults | Where-Object { $_.name.Replace('\', '/').EndsWith("/$target") }).Count -ne 1) {
                   throw "Missing exact Windows component file: $target"
@@ -434,11 +432,11 @@ jobs:
                 }
               }
               $partial = @{
-                schema = 'windows-cli-components-after-e2e-failure-v1'; host = (git rev-parse HEAD)
-                e2eFailed = 1; componentPassed = 14; posixSkipped = 11
+                schema = 'windows-cli-components-partial-v1'; host = (git rev-parse HEAD)
+                e2eFailed = [int]$e2eFailed; cleanupReceiptValid = $cleanupValid; componentPassed = 14; posixSkipped = 11
               } | ConvertTo-Json -Compress
               Write-Output "[windows-cli-components-partial] $partial"
-              throw "Windows Ctrl+C E2E failed (exit $e2eExit); the 25 independent components were verified."
+              throw "Windows Ctrl+C qualification failed (E2E exit $e2eExit; cleanup receipt valid: $cleanupValid); the 25 independent components were verified."
             }
             $result = [pscustomobject]@{
               success = $true
