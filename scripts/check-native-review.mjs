@@ -496,7 +496,7 @@ try {
       assert.ok(exited(wrapper, false) && exited(producer, true), "an owned Git producer survived cancellation");
     }
     console.log(JSON.stringify({local_diff_interrupt:["staged","working"], bytes_before_pause:102400,
-      owned_producers_reaped:true, prior_outputs_preserved:true}));
+      wrapper_reaped:true, git_producer_stopped:true, prior_outputs_preserved:true}));
   };
   const checkCapture = async () => {
     await checkLocalInterrupt();
