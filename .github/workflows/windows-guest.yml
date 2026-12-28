@@ -53,10 +53,9 @@ jobs:
       - name: Install the tagged runtime
         if: inputs.suite == 'capture-upgrade'
         run: pnpm --dir tagged --filter 'openclaw...' install --frozen-lockfile --ignore-scripts
-      - name: Install the candidate runtime and compiled test worker dependencies
-        run: >-
-          pnpm --dir candidate --filter 'openclaw...' --filter '@openclaw/code-mode-quickjs...'
-          --filter '@openclaw/memory-lancedb...' install --frozen-lockfile --ignore-scripts
+      - name: Install the candidate test workspace
+        working-directory: candidate
+        run: pnpm install --frozen-lockfile --prefer-offline --ignore-scripts
       - name: Reopen the tagged installation on Windows
         if: inputs.suite == 'capture-upgrade'
         shell: pwsh
