@@ -68,7 +68,7 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - id: clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
-      - if: matrix.os != 'macos-15-intel'
+      - if: runner.os != 'macOS'
         run: cargo +stable test --locked --all-targets
       - name: Build optimized executable
         if: runner.os != 'Linux'
@@ -190,20 +190,19 @@ jobs:
         shell: bash
         env:
           OPERATOR_EXPECTATION: ${{ matrix.os == 'windows-2022' && 'server-2022-mxc-unavailable' || '' }}
-          INTEL_RUST_TESTS: ${{ matrix.os == 'macos-15-intel' }}
         run: |
           install_root=""
           system_install=""
           capture_pid=""
           core_pid=""
           rust_pid=""
-          timed_setup() {
+          timed() {
             local label=$1 start=$SECONDS status=0
             shift
-            if [[ "$INTEL_RUST_TESTS" != true ]]; then "$@"; return; fi
-            echo "Intel setup start: $label"
+            if [[ "$RUNNER_OS" != macOS ]]; then "$@"; return; fi
+            echo "macOS qualification start: $label"
             "$@" || status=$?
-            echo "Intel setup end: $label exit=$status elapsed=$((SECONDS-start))s"
+            echo "macOS qualification end: $label exit=$status elapsed=$((SECONDS-start))s"
             return "$status"
           }
           join_rust_tests() {
@@ -223,10 +222,10 @@ jobs:
             if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
           }
           trap cleanup EXIT
-          # The vendor install and loopback checks can overlap Intel's Rust tests.
+          # The vendor install and loopback checks can overlap the macOS Rust tests.
           # Join before the package install reuses this runner's Cargo intermediates.
-          if [[ "$INTEL_RUST_TESTS" == true ]]; then
-            timed_setup cargo-tests cargo +stable test --locked --all-targets &
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            timed cargo-tests cargo +stable test --locked --all-targets &
             rust_pid=$!
           fi
           install_root=$(mktemp -d)
@@ -237,18 +236,18 @@ jobs:
               --require-hashes -r scripts/qualification-packages/image-oracle.txt
           fi
           cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
-          (cd "$install_root" && timed_setup npm-ci npm ci --no-audit --no-fund --ignore-scripts)
+          (cd "$install_root" && timed npm-ci npm ci --no-audit --no-fund --ignore-scripts)
           cli="$install_root/node_modules/.bin/openclaw"
           native=target/release/autoreview
           codex_name=codex
           if [[ "$RUNNER_OS" == Windows ]]; then cli+=.cmd; native+=.exe; codex_name+=.exe; fi
           helper=target/qualification-reference/skills/autoreview/scripts/autoreview
-          timed_setup openclaw node scripts/check-engine.mjs target/qualification-current/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
+          timed openclaw node scripts/check-engine.mjs target/qualification-current/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
           engine_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/"$codex_name")
           [[ ${#engine_bins[@]} == 1 && -x "${engine_bins[0]}" ]]
           codex_bin=${engine_bins[0]}
           source scripts/prepare-ci-codex.sh
-          timed_setup codex node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
+          timed codex node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
           join_rust_tests
           node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
           echo "archives_ready=true" >> "$GITHUB_OUTPUT"
@@ -257,28 +256,39 @@ jobs:
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
           review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
+          run_core() {
+            timed core node scripts/check-native-review.mjs --core-suite "${review_args[@]}"
+          }
+          join_core() {
+            core_exit=0
+            wait "$core_pid" || core_exit=$?
+            core_pid=""
+          }
           start_capture() {
-            node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
+            timed capture node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
             capture_pid=$!
+          }
+          join_capture() {
+            capture_exit=0
+            wait "$capture_pid" || capture_exit=$?
+            capture_pid=""
           }
           # On Linux x64, core overlaps Brew. As soon as Brew finishes, capture
           # takes its place. Join core before starting another foreground fixture.
           core_exit=""
           if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
-            node scripts/check-native-review.mjs --core-suite "${review_args[@]}" &
+            run_core &
             core_pid=$!
           else
             start_capture
           fi
           brew_exit=0
           if [[ "$RUNNER_OS" != Windows ]]; then
-            bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)" || brew_exit=$?
+            timed homebrew bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)" || brew_exit=$?
           fi
           if [[ -n "$core_pid" ]]; then
             start_capture
-            core_exit=0
-            wait "$core_pid" || core_exit=$?
-            core_pid=""
+            join_core
           fi
           claude=target/qualification-installed/claude
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -300,7 +310,7 @@ jobs:
           operator_args=()
           # Pinned Codex rejects strict MXC on Server 2022 before starting a session.
           if [[ -n "$OPERATOR_EXPECTATION" ]]; then operator_args=("$OPERATOR_EXPECTATION"); fi
-          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" "${operator_args[@]}" || operator_exit=$?
+          timed operator node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" "${operator_args[@]}" || operator_exit=$?
           if [[ "$RUNNER_OS" == Windows ]]; then
             (cd "$install_root" && sha256sum --check --strict claude.sha256) || operator_exit=$?
           fi
@@ -317,25 +327,32 @@ jobs:
                 exec node scripts/check-native-review.mjs --keyring-smoke "$@"
               ' fixture "${keyring_args[@]}" || operator_exit=$?
           else
-            node scripts/check-native-review.mjs --keyring-smoke "${keyring_args[@]}" || operator_exit=$?
+            timed keyring node scripts/check-native-review.mjs --keyring-smoke "${keyring_args[@]}" || operator_exit=$?
           fi
           named_exit=0 hostname_exit=0 auth_exit=0
-          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" || named_exit=$?
-          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only || hostname_exit=$?
-          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback || auth_exit=$?
-          if [[ -z "$core_exit" ]]; then
-            core_exit=0
-            node scripts/check-native-review.mjs --core-suite "${review_args[@]}" || core_exit=$?
+          timed named node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" || named_exit=$?
+          timed hostname node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only || hostname_exit=$?
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Start core after the host keychain fixture exits. Core and auth-fallback
+            # use private profiles, so the provider check can reuse capture's slot.
+            run_core &
+            core_pid=$!
+            join_capture
           fi
-          capture_exit=0
-          wait "$capture_pid" || capture_exit=$?
-          capture_pid=""
+          timed auth-fallback node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback || auth_exit=$?
+          if [[ -n "$core_pid" ]]; then
+            join_core
+          elif [[ -z "$core_exit" ]]; then
+            core_exit=0
+            run_core || core_exit=$?
+          fi
+          if [[ -n "$capture_pid" ]]; then join_capture; fi
           echo "Qualification exits: operator=$operator_exit core=$core_exit capture=$capture_exit"
           echo "Homebrew exit: $brew_exit; Codex provider exits: named=$named_exit hostname=$hostname_exit auth=$auth_exit"
           (( operator_exit == 0 && core_exit == 0 && capture_exit == 0 && brew_exit == 0 &&
              named_exit == 0 && hostname_exit == 0 && auth_exit == 0 ))
-      - name: Verify locked Rust tests on Intel macOS
-        if: "!cancelled() && matrix.os == 'macos-15-intel' && steps.clippy.outcome == 'success'"
+      - name: Verify locked Rust tests on macOS
+        if: "!cancelled() && runner.os == 'macOS' && steps.clippy.outcome == 'success'"
         shell: bash
         env:
           REVIEWERS_OUTCOME: ${{ steps.reviewers.outcome }}
@@ -345,7 +362,7 @@ jobs:
           if [[ "$REVIEWERS_OUTCOME" == skipped ]]; then
             cargo +stable test --locked --all-targets
           else
-            [[ "$RUST_TEST_EXIT" =~ ^[0-9]+$ ]] || { echo "Missing Intel Rust test result" >&2; exit 1; }
+            [[ "$RUST_TEST_EXIT" =~ ^[0-9]+$ ]] || { echo "Missing macOS Rust test result" >&2; exit 1; }
             exit "$RUST_TEST_EXIT"
           fi
       - name: Compare native and released POSIX guest review outcomes
