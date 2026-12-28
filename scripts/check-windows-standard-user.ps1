@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Full')][string]$Skill,
     [Parameter(Mandatory, ParameterSetName = 'GitOnly')][switch]$GitOnly,
     [Parameter(Mandatory, ParameterSetName = 'CompileProbe')][switch]$CompileProbe,
+    [Parameter(Mandatory, ParameterSetName = 'PrebuiltProbe')][switch]$PrebuiltProbe,
     [Parameter(Mandatory, ParameterSetName = 'PublicCli')][switch]$PublicCli,
     [Parameter(Mandatory, ParameterSetName = 'RegistryCapture')][switch]$RegistryCapture,
     [Parameter(Mandatory, ParameterSetName = 'SdkPathProbe')][switch]$SdkPathProbe,
@@ -14,11 +15,13 @@ param(
     [Parameter(Mandatory)][string]$Git,
     [Parameter(Mandatory, ParameterSetName = 'Full')]
     [Parameter(Mandatory, ParameterSetName = 'GitOnly')]
-    [Parameter(Mandatory, ParameterSetName = 'CompileProbe')][string]$Rustc,
+    [Parameter(Mandatory, ParameterSetName = 'CompileProbe')]
+    [Parameter(Mandatory, ParameterSetName = 'PrebuiltProbe')][string]$Rustc,
     [switch]$Child,
     [string]$ExpectedSid,
     [string]$RunName,
-    [string]$SourceSha256
+    [string]$SourceSha256,
+    [string]$GitProbeReceipt
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,6 +29,8 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
 $gatewayRevision = if ($SdkPathProbe) {
     'f5223077b906a3e4fd1d3c6271069d950a15c8ec'
+} elseif ($PrebuiltProbe) {
+    '9ab19dddc235fa656544e91ca7cfcfd150c2ff75'
 } elseif ($CompileProbe) {
     '51b5aea6ab8740cca701894304f44a79f169e20e'
 } elseif ($GitOnly) {
@@ -38,9 +43,9 @@ $gatewayRevision = if ($SdkPathProbe) {
     '51b5aea6ab8740cca701894304f44a79f169e20e'
 }
 $guestRevision = '6a408add31464991b80ac0034fdb5a35e63b00a8'
-$full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli -and !$RegistryCapture -and !$CompileProbe
-$needsRust = $full -or $GitOnly -or $CompileProbe
-$suite = if ($CompileProbe) { 'standard-user-compile' } elseif ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } elseif ($RegistryCapture) { 'standard-user-registry' } else { 'standard-user' }
+$full = !$GitOnly -and !$SdkPathProbe -and !$PublicCli -and !$RegistryCapture -and !$CompileProbe -and !$PrebuiltProbe
+$needsRust = $full -or $GitOnly -or $CompileProbe -or $PrebuiltProbe
+$suite = if ($PrebuiltProbe) { 'standard-user-prebuilt' } elseif ($CompileProbe) { 'standard-user-compile' } elseif ($SdkPathProbe) { 'standard-user-sdk-path' } elseif ($GitOnly) { 'standard-user-git' } elseif ($PublicCli) { 'standard-user-cli' } elseif ($RegistryCapture) { 'standard-user-registry' } else { 'standard-user' }
 $usedGuest = if ($full) { $guestRevision } else { $null }
 $testPaths = @('test/e2e/mxc-autoreview-git.live.test.ts')
 $expected = @('checks Git ownership for host and guest-created worktrees inside Windows MXC')
@@ -48,7 +53,7 @@ if ($full) {
     $testPaths = @('test/e2e/mxc-autoreview-duplex.live.test.ts') + $testPaths
     $expected = @('runs the installed Rust guest through Windows MXC with caller model and cancellation policy') + $expected
 }
-if ($SdkPathProbe -or $CompileProbe) { $expected = @() }
+if ($SdkPathProbe -or $CompileProbe -or $PrebuiltProbe) { $expected = @() }
 if ($PublicCli) {
     $testPaths = @('src/commands/agent-exec-sandbox-interrupt.windows.live.test.ts')
     $expected = @('waits for slow sandbox disposal after attached Ctrl+C with the public Windows release CLI')
@@ -331,7 +336,7 @@ if ($Child) {
         $env:PATH = @(
             $bin,
             (Split-Path $Node), (Split-Path $Git)
-            if ($needsRust) { Split-Path $Rustc }
+            if ($needsRust -and !$PrebuiltProbe) { Split-Path $Rustc }
             $PSHOME,
             "$env:SystemRoot\System32", $env:SystemRoot, "$env:SystemRoot\System32\Wbem"
         ) -join ';'
@@ -357,6 +362,17 @@ if ($Child) {
                 passed = 0; skipped = 0; probe = $probe
             } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'result.json')
             Write-Output "Completed SDK path diagnostic: $($probe.compactDisposition)."
+            exit 0
+        }
+        if ($PrebuiltProbe) {
+            . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
+            Invoke-PrebuiltGitProbe $Gateway $root $ExpectedSid $Node $SourceSha256 $GitProbeReceipt
+            $prebuilt = $GitProbeReceipt | ConvertFrom-Json
+            @{
+                sid = $ExpectedSid; suite = $suite; gateway = $gatewayRevision; guest = $usedGuest
+                passed = 0; skipped = 0; prebuilt = $true; hostOwner = $true
+                executableSha256 = $prebuilt.executableSha256
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'result.json')
             exit 0
         }
         if ($CompileProbe) {
@@ -626,13 +642,28 @@ try {
     if (!$SdkPathProbe) {
         $sourceArchive = Join-Path $Gateway '.qualification/gateway-source.zip'
         $env:GIT_NO_LAZY_FETCH = '1'
-        if ($CompileProbe) {
+        if ($PrebuiltProbe) {
+            & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision -- `
+                test/fixtures/mxc-autoreview-git.rs test/fixtures/mxc-autoreview-owner.rs test/fixtures/mxc-autoreview-git-probe.mts
+        } elseif ($CompileProbe) {
             & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision -- `
                 test/fixtures/mxc-autoreview-git.rs test/fixtures/mxc-autoreview-owner.rs
         } else {
             & $Git -C $Gateway archive --format=zip "--output=$sourceArchive" $gatewayRevision
         }
         $SourceSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceArchive).Hash.ToLowerInvariant()
+    }
+    if ($PrebuiltProbe) {
+        . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
+        $GitProbeReceipt = New-PrebuiltGitProbe $sourceArchive $Gateway $Rustc
+        $builtProbe = $GitProbeReceipt | ConvertFrom-Json
+        Write-Output ('[windows-prebuilt-builder] ' + (@{
+            schema = 'windows-prebuilt-git-v1'; source = $gatewayRevision; sourceArchiveSha256 = $SourceSha256
+            target = $builtProbe.target; edition = $builtProbe.edition
+            gitSha256 = $builtProbe.gitSha256; ownerSha256 = $builtProbe.ownerSha256
+            executableSha256 = $builtProbe.executableSha256
+            compilerSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $Rustc).Hash.ToLowerInvariant()
+        } | ConvertTo-Json -Compress))
     }
     $RunName = 'mxc-standard-' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
     $name = 'mxc' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -681,7 +712,9 @@ try {
             foreach ($argument in @('-Rustc', $Rustc)) { $start.ArgumentList.Add($argument) }
         }
     }
-    if ($CompileProbe) {
+    if ($PrebuiltProbe) {
+        foreach ($argument in @('-PrebuiltProbe', '-GitProbeReceipt', $GitProbeReceipt)) { $start.ArgumentList.Add($argument) }
+    } elseif ($CompileProbe) {
         $start.ArgumentList.Add('-CompileProbe')
     } elseif ($PublicCli) {
         $start.ArgumentList.Add('-PublicCli')
@@ -695,7 +728,7 @@ try {
     }
     $operationLimit = if ($SdkPathProbe) { 180000 } else { 1500000 }
     $operationClock = [System.Diagnostics.Stopwatch]::StartNew()
-    if ($full -or $CompileProbe) { Test-AccountProcessSettlement $start $sid $operationClock $operationLimit }
+    if ($full -or $CompileProbe -or $PrebuiltProbe) { Test-AccountProcessSettlement $start $sid $operationClock $operationLimit }
     if ($operationClock.ElapsedMilliseconds -ge $operationLimit) { throw 'The account operation budget is exhausted.' }
     $process = [System.Diagnostics.Process]::Start($start)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
@@ -741,6 +774,10 @@ try {
     if ($receipt.sid -cne $sid -or $receipt.suite -cne $suite -or $receipt.gateway -cne $gatewayRevision -or
         $receipt.guest -cne $usedGuest -or $receipt.passed -ne $expected.Count -or $receipt.skipped -ne 0) {
         throw 'The standard-user result receipt is incomplete.'
+    }
+    if ($PrebuiltProbe -and ($receipt.prebuilt -cne $true -or $receipt.hostOwner -cne $true -or
+        $receipt.executableSha256 -cne ($GitProbeReceipt | ConvertFrom-Json).executableSha256)) {
+        throw 'The prebuilt fixture control receipt is incomplete.'
     }
     if ($CompileProbe -and ($receipt.compiled -cne $true -or $receipt.hostOwner -cne $true)) {
         throw 'The compile-only control receipt is incomplete.'
@@ -857,7 +894,9 @@ if ($failure -or $cleanupFailure) {
     [Console]::Error.WriteLine('[windows-standard-user] FAILED (exit 1)')
     exit 1
 }
-$summary = if ($CompileProbe) {
+$summary = if ($PrebuiltProbe) {
+    'Passed the verified prebuilt Rust Git fixture in the standard account; both ownership roots and zero survivors verified, exact account/profile removed. No child compilation, Gateway or guest flow was exercised.'
+} elseif ($CompileProbe) {
     'Passed the exact Windows Rust Git fixture compile and host ownership control; zero surviving processes and exact account/profile removal. No Gateway or guest flow was exercised.'
 } elseif ($SdkPathProbe) {
     'Completed Windows SDK path diagnostic; exact account and unloaded profile removed. This control does not qualify the full guest flow.'
