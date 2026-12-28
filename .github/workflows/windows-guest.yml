@@ -28,7 +28,7 @@ jobs:
                 (inputs.suite == 'protected-skill' && 'f27f50c1ceb138637318ffcc809bfa57eb5a2aa5') ||
                 (inputs.suite == 'components' && 'b55573302d0863878c781c60c92f2b421b489459') ||
                 (inputs.suite == 'components-c' && '938608ed81cff1ccb916e50ce3e723b2deb8fb1e') ||
-                (inputs.suite == 'capture-holder' && 'a58e4ab73ef9e688261002ffa7a929740174ab81') ||
+                (inputs.suite == 'capture-holder' && 'e2e93d4bc6cb143e50e11440b4985a0694696d34') ||
                 (inputs.suite == 'gateway-inventory' && '37f68ad106cc24c65cf514c9787245b02e225bc3') ||
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
@@ -151,6 +151,16 @@ jobs:
                 $holderControl.holder.syscall -cne 'unlink' -or $holderControl.holder.worker -ne 1 -or
                 $holderControl.holder.localReferences -ne 1) {
               throw 'The native control did not identify and release its actual capture holder.'
+            }
+            $toolFactNames = @('pathPresent', 'digestValid', 'registryMatch', 'regular', 'singleLink',
+              'volume', 'fileId', 'installedIdentity')
+            foreach ($name in $toolFactNames) {
+              if ($holderControl.tool.$name -isnot [bool] -or !$holderControl.tool.$name) {
+                throw 'The native control did not verify its installed PowerShell identity.'
+              }
+            }
+            if ($holderControl.tool.spelling -cnotin @('exact', 'case-only')) {
+              throw 'The native control did not verify its physical PowerShell spelling.'
             }
             foreach ($name in $holderCountNames) {
               $count = $holderControl.holder.$name

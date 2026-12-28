@@ -1,6 +1,64 @@
 # Build the synthetic test fixture before creating the product account. The
 # archive is also the child's source input, so checkout newline filters cannot
 # create a different source identity on either side of this boundary.
+function New-PrebuiltGitReceipt([string]$Gateway, [string]$Receipt) {
+    $path = Join-Path $Gateway '.qualification/prebuilt-git/receipt.json'
+    $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($Receipt)
+    if ($bytes.Length -lt 1 -or $bytes.Length -gt 4KB) { throw 'Invalid prebuilt receipt size.' }
+    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $file.Write($bytes) } finally { $file.Dispose() }
+    # Hold the created receipt read-only through account settlement. The child
+    # receives its digest, avoiding CreateProcessWithLogonW's 1024-character limit.
+    $held = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($held)).ToLowerInvariant()
+        if ($digest -cne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()) {
+            throw 'The created prebuilt receipt changed.'
+        }
+        return @{ Handle = $held; Digest = $digest }
+    } catch { $held.Dispose(); throw }
+}
+
+function Read-PrebuiltGitReceipt([string]$Gateway, [string]$Digest) {
+    if ($Digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid prebuilt receipt digest.' }
+    $path = Join-Path $Gateway '.qualification/prebuilt-git/receipt.json'
+    $item = Get-Item -LiteralPath $path
+    if ($item -isnot [IO.FileInfo]) { throw 'The prebuilt receipt must be a regular file.' }
+    $ancestor = $item
+    while ($null -ne $ancestor) {
+        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The prebuilt receipt must have physical ancestry.' }
+        $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
+    }
+    $file = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($file.Length -lt 1 -or $file.Length -gt 4KB) { throw 'Invalid prebuilt receipt size.' }
+        $bytes = [byte[]]::new([int]$file.Length)
+        $file.ReadExactly($bytes)
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $Digest) {
+            throw 'The prebuilt receipt digest does not match its builder.'
+        }
+        return [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    } finally { $file.Dispose() }
+}
+
+function Get-LogonCommandLineLength([Diagnostics.ProcessStartInfo]$Start) {
+    if ($Start.Arguments.Length -ne 0) { throw 'The account launcher requires structured arguments.' }
+    # Match .NET's Windows BuildCommandLine/PasteArguments serialization without
+    # exposing arguments or accessing Environment (which must remain null).
+    $name = $Start.FileName.Trim()
+    $length = $name.Length + 1 # terminating NUL
+    if (!$name.StartsWith('"') -or !$name.EndsWith('"')) { $length += 2 }
+    foreach ($argument in $Start.ArgumentList) {
+        $length += 1 + $argument.Length
+        if ($argument.Length -eq 0 -or $argument -match '[\s"]') {
+            $length += 2
+            foreach ($quote in [regex]::Matches($argument, '\\*"')) { $length += $quote.Length }
+            $length += [regex]::Match($argument, '\\+$').Length
+        }
+    }
+    return $length
+}
+
 function New-PrebuiltGitProbe([string]$Archive, [string]$Gateway, [string]$Rustc) {
     $root = Join-Path $Gateway '.qualification/prebuilt-git'
     New-Item -ItemType Directory -Path $root | Out-Null

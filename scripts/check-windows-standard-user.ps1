@@ -21,7 +21,7 @@ param(
     [string]$ExpectedSid,
     [string]$RunName,
     [string]$SourceSha256,
-    [string]$GitProbeReceipt
+    [string]$GitProbeReceiptSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -367,6 +367,7 @@ if ($Child) {
         }
         if ($PrebuiltProbe) {
             . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
+            $GitProbeReceipt = Read-PrebuiltGitReceipt $Gateway $GitProbeReceiptSha256
             Invoke-PrebuiltGitProbe $Gateway $root $ExpectedSid $Node $SourceSha256 $GitProbeReceipt
             $prebuilt = $GitProbeReceipt | ConvertFrom-Json
             @{
@@ -492,6 +493,8 @@ process.stdout.write(ids.join(','));
             $env:OPENCLAW_TEST_RELEASE_COMMIT = $gatewayRevision
         }
         if ($full) {
+            . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
+            $GitProbeReceipt = Read-PrebuiltGitReceipt $Gateway $GitProbeReceiptSha256
             if ([string]::IsNullOrEmpty($GitProbeReceipt)) { throw 'The Full prebuilt fixture receipt must be supplied.' }
             $prebuilt = $GitProbeReceipt | ConvertFrom-Json
             if ($prebuilt.executableSha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid Full prebuilt fixture digest.' }
@@ -636,6 +639,7 @@ $stderrTask = $null
 $password = $null
 $failure = $null
 $cleanupFailure = $null
+$prebuiltReceiptFile = $null
 try {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_REPOSITORY -cne 'openclaw/autoreview' -or
         $env:GITHUB_REF -cne 'refs/heads/main' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
@@ -672,6 +676,8 @@ try {
         . (Join-Path $PSScriptRoot 'check-windows-prebuilt-git.ps1')
         $GitProbeReceipt = New-PrebuiltGitProbe $sourceArchive $Gateway $Rustc
         $builtProbe = $GitProbeReceipt | ConvertFrom-Json
+        $prebuiltReceiptFile = New-PrebuiltGitReceipt $Gateway $GitProbeReceipt
+        $GitProbeReceiptSha256 = $prebuiltReceiptFile.Digest
         Write-Output ('[windows-prebuilt-builder] ' + (@{
             schema = 'windows-prebuilt-git-v1'; source = $gatewayRevision; sourceArchiveSha256 = $SourceSha256
             target = $builtProbe.target; edition = $builtProbe.edition
@@ -728,7 +734,7 @@ try {
         }
     }
     if ($usesPrebuilt) {
-        foreach ($argument in @('-GitProbeReceipt', $GitProbeReceipt)) { $start.ArgumentList.Add($argument) }
+        foreach ($argument in @('-GitProbeReceiptSha256', $GitProbeReceiptSha256)) { $start.ArgumentList.Add($argument) }
     }
     if ($PrebuiltProbe) {
         $start.ArgumentList.Add('-PrebuiltProbe')
@@ -743,6 +749,13 @@ try {
     } elseif ($full) {
         $start.ArgumentList.Add('-Skill')
         $start.ArgumentList.Add($Skill)
+    }
+    if ($usesPrebuilt) {
+        $commandLineChars = Get-LogonCommandLineLength $start
+        Write-Output ('[windows-standard-user-launch] ' + (@{
+            schema = 'windows-standard-user-launch-v1'; commandLineChars = $commandLineChars; limit = 1024
+        } | ConvertTo-Json -Compress))
+        if ($commandLineChars -gt 1024) { throw 'The account command line exceeds the native logon limit.' }
     }
     $operationLimit = if ($SdkPathProbe) { 180000 } else { 1500000 }
     $operationClock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -908,6 +921,7 @@ try {
     }
     if ($process) { $process.Dispose() }
     if ($password) { $password.Dispose() }
+    if ($prebuiltReceiptFile) { $prebuiltReceiptFile.Handle.Dispose() }
 }
 if ($failure -or $cleanupFailure) {
     if ($failure) { Write-Error $failure -ErrorAction Continue }
