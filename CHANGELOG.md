@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Keep reviewer timeouts and interruption responsive while rendering large streamed messages. Output still masks credentials and escapes terminal controls before display.
+
 * Review prompts identify Auto Review as the owner of Git scope verification, so reviewers can assess captured evidence from an isolated workspace.
 
 * Local reviews honor the repository's `core.bigFileThreshold` when deciding whether a changed file can be reviewed as text.

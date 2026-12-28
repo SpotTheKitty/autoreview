@@ -13,6 +13,32 @@ fn run(command: &mut Command) -> ! {
     std::process::exit(command.status().unwrap().code().unwrap_or(1));
 }
 
+// Keep the connection open for the lifetime of this descendant. Its parent
+// announces readiness only after the test server has accepted the connection.
+fn observe_descendant() {
+    let origin = env!("TEST_URL").strip_prefix("http://").unwrap().strip_suffix("/v1").unwrap();
+    let mut socket = std::net::TcpStream::connect(origin).unwrap();
+    write!(socket, "GET /descendant HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut reader = io::BufReader::new(socket);
+    let mut status = String::new();
+    io::BufRead::read_line(&mut reader, &mut status).unwrap();
+    assert!(status.starts_with("HTTP/1.1 200 "));
+    io::stdout().write_all(b"+").unwrap();
+    io::stdout().flush().unwrap();
+    io::copy(&mut reader, &mut io::sink()).unwrap();
+}
+
+fn spawn_descendant() {
+    let mut child = Command::new(env::current_exe().unwrap())
+        .arg("descendant")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn().unwrap();
+    let mut ready = [0];
+    child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"+");
+}
+
 // Hold the synthetic operator lock across the genuine OAuth reply. A second
 // open through the staged home must encounter that same kernel lock.
 fn hold_file_login() {
@@ -185,9 +211,7 @@ fn main() {
         return;
     }
     if args.first().is_some_and(|a| a == "descendant") {
-        thread::sleep(Duration::from_secs(4));
-        fs::write(env!("TEST_ORPHAN"), "escaped").unwrap();
-        return;
+        return observe_descendant();
     }
     let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
     let vendor_command = || {
@@ -300,14 +324,14 @@ fn main() {
             io::stdout().flush().unwrap();
         }
         io::stdin().read_to_end(&mut Vec::new()).unwrap();
-        Command::new(&exe).arg("descendant").spawn().unwrap();
+        spawn_descendant();
         fs::write(env!("TEST_READY"), "started").unwrap();
         thread::sleep(Duration::from_secs(30));
         return;
     }
     if behavior == "stream-stalled" {
-        Command::new(&exe).arg("descendant").spawn().unwrap();
-        println!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}", "x".repeat(2_000_000));
+        spawn_descendant();
+        println!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}", "x雪".repeat(500_000));
         io::stdout().flush().unwrap();
         fs::write(env!("TEST_READY"), "large row written").unwrap();
         thread::sleep(Duration::from_secs(30));
@@ -331,6 +355,7 @@ fn main() {
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
     cmd.args(args);
     if behavior == "stream" {
+        spawn_descendant();
         eprintln!("diagnostic canary: unstructured-trace-canary");
         run(&mut cmd);
     }

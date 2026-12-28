@@ -69,7 +69,7 @@ const gitPath=process.platform==="win32" && !existsSync(gitArg) ? gitArg+".exe" 
 const native = realpathSync(nativeArg), vendor = realpathSync(vendorArg), git = realpathSync(gitPath);
 const root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()),"autoreview-native-")));
 const repo = join(root,"repo"), bin = join(root,"bin"), behavior = join(root,"behavior");
-const ready = join(root,"ready"), orphan = join(root,"orphan"), filename=join(repo,"discount.js");
+const ready = join(root,"ready"), filename=join(repo,"discount.js");
 const jsonPath=join(root,"report.json"), statusPath=join(root,"status.json");
 const win=process.platform==="win32", suffix=win?".exe":"";
 let requests=0, delivered=0, fixtureError, active, primaryError, keyringReceipt;
@@ -84,9 +84,17 @@ const attemptedModels=[];
 const replayObservations=[];
 let archive;
 let changeUnborn;
-let stageRoot, streamTurnSeen = false;
+let stageRoot, descendant, streamTurnSeen = false;
 const server=createServer(async(req,res)=>{
   try {
+    if (req.method==="GET" && req.url==="/descendant") {
+      assert.equal(descendant,undefined,"unexpected second fixture descendant");
+      const started=performance.now();
+      descendant={response:res,lifetime:new Promise(resolve=>res.once("close",()=>resolve(performance.now()-started)))};
+      res.writeHead(200,{Connection:"close"});
+      res.flushHeaders();
+      return;
+    }
     if (req.url==="/oauth/token" || req.url==="/backend-api/wham/config/bundle") {
       assert.equal(readFileSync(join(root,"vendor.log"),"utf8"),"exec","preflight used the saved identity");
       if(await loginEndpoints(req,res,loginState)) return;
@@ -263,7 +271,7 @@ try {
   const shim=join(bin,"codex-fixture"+suffix);
   execFileSync("rustc",["--crate-name","review_fixture",fileURLToPath(new URL("./fixtures/native-review-cli.rs",import.meta.url)),"-o",shim],
     {env:{...process.env,TEST_CODEX:vendor,TEST_GIT:git,TEST_URL:"http://127.0.0.1:"+server.address().port+"/v1",
-      TEST_RUNTIME:join(root,"runtime"),TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
+      TEST_RUNTIME:join(root,"runtime"),TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
   copyFileSync(shim,join(bin,"git"+suffix));
   for (const name of ["pi","claude"]) copyFileSync(shim,join(bin,name+"-probe"+suffix));
   // Keep the operator PATH free of interpreters even on Python-equipped CI hosts.
@@ -353,6 +361,21 @@ try {
       else child.kill(interrupt);
     }
     const [code,exitSignal]=await ended;active=null;
+    let descendantMs=null;
+    if (["stream","stream-stalled","interrupt","timeout"].includes(kind)) {
+      assert.ok(descendant,kind+" descendant did not connect: "+diagnostic);
+      // A living child holds its own socket. Kernel teardown closes it even
+      // when the reviewer leader has already exited or the operator pipe stalls.
+      try {
+        if (!descendant.response.closed) await once(descendant.response,"close",{signal:AbortSignal.timeout(2000)});
+        descendantMs=Math.round(await descendant.lifetime);
+      } catch (cause) {
+        throw new Error(kind+" reviewer descendant survived termination",{cause});
+      } finally {
+        descendant.response.destroy();
+        descendant=undefined;
+      }
+    }
     if(code && !["mutation","scope","timeout","interrupt"].includes(kind)) {
       const log=existsSync(join(root,"vendor.log"))?readFileSync(join(root,"vendor.log"),"utf8"):"no vendor launch";
       const events=log.split("\n").map(s=>{try{return JSON.parse(s).type;}catch{return null;}}).filter(Boolean);
@@ -365,7 +388,7 @@ try {
       process.platform==="darwin" ? Number(diagnostic.match(/(\d+)\s+maximum resident set size/)?.[1]) :
       Number(diagnostic.match(/native_maxrss_kib=(\d+)/)?.[1])*1024;
     if(measured && code===0)assert.ok(rss>0,"missing native peak RSS sample");
-    return {code,exitSignal,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic,leakedTrace,visibleRedaction};
+    return {code,exitSignal,rss,descendantMs,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic,leakedTrace,visibleRedaction};
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
@@ -448,8 +471,11 @@ try {
     const started=performance.now(), run=await review("stream-stalled",[...args,"--engine-timeout-seconds","2"]);
     assert.equal(run.code,1,run.diagnostic);
     assert.ok(run.status.timed_out && existsSync(ready),run.diagnostic);
+    assert.ok(run.descendantMs<4000,"two-second reviewer deadline left the child running for "+run.descendantMs+" ms");
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
-    checkStage(args,"engine_timeout");
+    const stage=checkStage(args,"engine_timeout");
+    if (stage) assert.ok(stage.stdout_delivered_to_display,"stalled row did not reach the display");
+    console.log(JSON.stringify({stalled_output_descendant_ms:run.descendantMs}));
   }
   if (sparseOnly) { await checkSparse(); } else if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
@@ -601,8 +627,6 @@ try {
         }
         receipt.interrupts[name]=exits;
       }
-      await delay(4200);
-      assert.ok(!existsSync(orphan),"reviewer descendant survived launcher interruption");
     }
     console.log(JSON.stringify(receipt));
   } else {
@@ -672,7 +696,6 @@ try {
   await checkStalledDisplay();
   run=await review("interrupt",interruptStage,win?"SIGBREAK":"SIGINT");assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
   checkStage(interruptStage,"interrupted");
-  await delay(4200);assert.ok(!existsSync(orphan),"reviewer descendant survived termination");
   runGit("restore","--worktree","discount.js");
   runGit("checkout","-q","-b","upstream",rootCommit);
   writeFileSync(join(repo,"upstream.js"),"// base branch only\n");runGit("add","upstream.js");runGit("commit","-qm","diverge base");
@@ -818,7 +841,6 @@ with m['capture_storage'](Path.cwd()):
   assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.status,"reviewer_unavailable");
   assert.equal(run.status.timed_out,true);assert.equal(run.status.report_produced,false);
   assert.ok(existsSync(ready));assert.deepEqual(readFileSync(jsonPath),previousLocal);
-  await delay(4200);assert.ok(!existsSync(orphan),"mixed local reviewer descendant survived timeout");
   run=await review("mutation",[],false,local);
   assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),previousLocal);
   runGit("reset","--hard",rootCommit);

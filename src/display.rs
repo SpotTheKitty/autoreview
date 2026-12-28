@@ -16,7 +16,6 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 // There is at most one in-flight line. Deadline/interruption ends the CLI
 // even when the operator keeps an unread pipe open.
 pub(crate) struct StreamSink {
-    redactor: Redactor,
     send: mpsc::SyncSender<(bool, String)>,
     done: mpsc::Receiver<io::Result<()>>,
 }
@@ -45,6 +44,11 @@ impl StreamSink {
             .spawn(move || {
                 while let Ok((diagnostic, text)) = lines.recv() {
                     let output = if diagnostic { &mut stderr } else { &mut stdout };
+                    // Format on the writer so a large reviewer row cannot delay
+                    // process cancellation. Only redacted, escaped bytes reach the pipe.
+                    let mut value = Value::String(text);
+                    redactor.redact_report(&mut value);
+                    let text = escaped(value.as_str().unwrap(), usize::MAX, true);
                     // File writes directly to the duplicated OS stream. Syncing
                     // an ordinary output file is outside its display contract.
                     let result = output
@@ -55,11 +59,7 @@ impl StreamSink {
                     }
                 }
             })?;
-        Ok(Self {
-            redactor,
-            send,
-            done,
-        })
+        Ok(Self { send, done })
     }
     pub(crate) fn write(
         &self,
@@ -69,9 +69,6 @@ impl StreamSink {
         timeout: Duration,
         signal: &AtomicUsize,
     ) -> io::Result<()> {
-        let mut value = Value::String(text);
-        self.redactor.redact_report(&mut value);
-        let text = escaped(value.as_str().unwrap(), usize::MAX, true);
         self.send
             .send((stderr, text))
             .map_err(|_| io::Error::other("stream writer exited"))?;
@@ -310,7 +307,7 @@ pub(crate) fn escaped(text: &str, limit: usize, multiline: bool) -> String {
             out.push(c);
         } else if c.is_control() {
             write!(&mut out, "\\x{:02x}", c as u32).unwrap();
-        } else if get_general_category(c) == GeneralCategory::Format {
+        } else if !c.is_ascii() && get_general_category(c) == GeneralCategory::Format {
             if c as u32 <= 0xffff {
                 write!(&mut out, "\\u{:04x}", c as u32).unwrap();
             } else {
@@ -321,7 +318,7 @@ pub(crate) fn escaped(text: &str, limit: usize, multiline: bool) -> String {
         }
     }
     let suffix = "...[truncated]";
-    if out.chars().count() > limit {
+    if out.len() > limit && out.chars().count() > limit {
         out.truncate(out.char_indices().nth(limit - suffix.len()).unwrap().0);
         out.push_str(suffix);
     }
