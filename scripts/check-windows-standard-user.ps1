@@ -72,6 +72,210 @@ function Get-AccountProcesses([string]$Sid) {
     }
 }
 
+function Join-AccountProcesses([string]$Sid, [System.Diagnostics.Stopwatch]$Clock, [int]$OperationLimit) {
+    # Parent exit is not descendant settlement. Join only held, revalidated
+    # identities, within both the original operation budget and cleanup's 20s cap.
+    $started = $Clock.ElapsedMilliseconds
+    $deadline = [Math]::Min([long]$OperationLimit, $started + 20000)
+    $records = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $summary = [ordered]@{
+        schema = 'windows-standard-user-settlement-v1'; outcome = 'identity-unverified'
+        budgetMs = [Math]::Max(0, $deadline - $started); elapsedMs = 0
+        firstCensus = 0; censuses = 0; witnessed = 0; alreadyGone = 0; naturalExits = 0; remaining = $null
+        images = [ordered]@{ node = 0; powershell = 0; console = 0; git = 0; rust = 0; guest = 0; mxc = 0; other = 0 }
+        parents = [ordered]@{ witnessed = 0; unverified = 0 }
+    }
+    try {
+        while ($true) {
+            if ($Clock.ElapsedMilliseconds -gt $deadline) {
+                $summary.outcome = 'deadline'
+                throw 'Standard-user natural settlement exceeded its existing budget.'
+            }
+            $census = @(Get-AccountProcesses $Sid)
+            if ($summary.censuses -eq 0) { $summary.firstCensus = $census.Count }
+            $summary.censuses++
+            $summary.remaining = $null
+            $active = [System.Collections.Generic.List[object]]::new()
+            foreach ($item in $census) {
+                if ($item.CreationDate -isnot [datetime] -or $item.ProcessId -le 0) {
+                    throw 'A standard-user process has an unverifiable creation identity.'
+                }
+                $processId = [int]$item.ProcessId
+                if ($seen.ContainsKey($processId)) {
+                    $record = $seen[$processId]
+                    if ($record.Born -ne $item.CreationDate) { throw 'A witnessed process identity was replaced.' }
+                    if ($record.Process.HasExited) { continue }
+                    $held = $record.Process
+                } else {
+                    if ($records.Count -ge 64) { throw 'Too many standard-user process identities to settle.' }
+                    $held = $null
+                    try {
+                        $held = [System.Diagnostics.Process]::GetProcessById($processId)
+                        $null = $held.Handle
+                    } catch {
+                        if ($held) { $held.Dispose() }
+                        $current = Get-CimInstance Win32_Process -Filter "ProcessId=$processId"
+                        if (!$current) { $summary.alreadyGone++; continue }
+                        throw 'A standard-user process could not be held for identity verification.'
+                    }
+                    $record = [pscustomobject]@{ Process = $held; Born = $item.CreationDate }
+                    $records.Add($record)
+                    $seen[$processId] = $record
+                }
+                $current = Get-CimInstance Win32_Process -Filter "ProcessId=$processId"
+                if (!$current) {
+                    if ($held.HasExited) { $summary.alreadyGone++; continue }
+                    throw 'A held standard-user process could not be located.'
+                }
+                if ($current.CreationDate -ne $record.Born) { throw 'A witnessed process identity was replaced.' }
+                try {
+                    $owner = Invoke-CimMethod -InputObject $current -MethodName GetOwnerSid
+                } catch {
+                    if ($held.HasExited -and !(Get-CimInstance Win32_Process -Filter "ProcessId=$processId")) {
+                        $summary.alreadyGone++; continue
+                    }
+                    throw 'A held standard-user process owner could not be verified.'
+                }
+                if ($held.HasExited) { $summary.alreadyGone++; continue }
+                if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $Sid) {
+                    throw 'A held process no longer has the verified standard-user identity.'
+                }
+                $image = switch -Exact ($current.Name.ToLowerInvariant()) {
+                    'node.exe' { 'node' }; 'pwsh.exe' { 'powershell' }
+                    'conhost.exe' { 'console' }; 'openconsole.exe' { 'console' }
+                    'git.exe' { 'git' }; 'rustc.exe' { 'rust' }; 'cargo.exe' { 'rust' }
+                    'autoreview.exe' { 'guest' }; 'wxc-exec.exe' { 'mxc' }; default { 'other' }
+                }
+                $summary.images[$image]++
+                $parent = $records | Where-Object {
+                    $_.Process.Id -eq $current.ParentProcessId -and $_.Born -le $current.CreationDate -and !$_.Process.HasExited
+                } | Select-Object -First 1
+                if ($parent) { $summary.parents.witnessed++ } else { $summary.parents.unverified++ }
+                $summary.witnessed++
+                $active.Add($held)
+            }
+            $summary.remaining = $active.Count
+            if ($Clock.ElapsedMilliseconds -gt $deadline) {
+                $summary.outcome = 'deadline'
+                throw 'Standard-user natural settlement exceeded its existing budget.'
+            }
+            if ($active.Count -eq 0) {
+                if ($census.Count -eq 0) {
+                    $summary.outcome = 'settled'
+                    break
+                }
+                continue
+            }
+            foreach ($held in $active) {
+                $remainingMs = [Math]::Max(0, $deadline - $Clock.ElapsedMilliseconds)
+                if (!$held.WaitForExit([int]$remainingMs)) {
+                    $summary.outcome = 'still-running'
+                    throw 'Standard-user processes remained after the bounded natural-exit join.'
+                }
+                $summary.naturalExits++
+                $summary.remaining--
+            }
+            # A new same-SID process may have appeared while a witnessed parent
+            # retired. A fresh verified census, not the old handle set, admits success.
+        }
+    } finally {
+        $summary.elapsedMs = $Clock.ElapsedMilliseconds - $started
+        Write-Output ('[windows-standard-user-settlement] ' + ($summary | ConvertTo-Json -Depth 4 -Compress))
+        foreach ($record in $records) { $record.Process.Dispose() }
+    }
+}
+
+function Test-AccountProcessSettlement([System.Diagnostics.ProcessStartInfo]$Start, [string]$Sid,
+    [System.Diagnostics.Stopwatch]$Clock, [int]$OperationLimit) {
+    function Get-ControlBirth([System.Diagnostics.Process]$Control) {
+        $first = Get-CimInstance Win32_Process -Filter "ProcessId=$($Control.Id)"
+        if (!$first -or $first.CreationDate -isnot [datetime]) { throw 'The control has no creation identity.' }
+        $owner = Invoke-CimMethod -InputObject $first -MethodName GetOwnerSid
+        $second = Get-CimInstance Win32_Process -Filter "ProcessId=$($Control.Id)"
+        if ($Control.HasExited -or !$second -or $first.CreationDate -ne $second.CreationDate -or
+            $owner.ReturnValue -ne 0 -or $owner.Sid -cne $Sid) {
+            throw 'The held control does not have a stable standard-user identity.'
+        }
+        return $first.CreationDate
+    }
+    $arguments = @($Start.ArgumentList)
+    try {
+        $Start.RedirectStandardInput = $true
+        foreach ($kind in @('natural', 'persistent')) {
+            $Start.ArgumentList.Clear()
+            $command = if ($kind -ceq 'natural') {
+                "[Console]::Out.WriteLine('ready'); Start-Sleep -Seconds 5; exit 0"
+            } else {
+                "[Console]::Out.WriteLine('ready'); [void][Console]::In.ReadLine(); exit 0"
+            }
+            foreach ($argument in @('-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $command)) {
+                $Start.ArgumentList.Add($argument)
+            }
+            $control = $null
+            try {
+                $control = [System.Diagnostics.Process]::Start($Start)
+                $null = $control.Handle
+                $ready = $control.StandardOutput.ReadLineAsync()
+                $errors = $control.StandardError.ReadToEndAsync()
+                $remaining = [Math]::Max(0, [Math]::Min(5000, $OperationLimit - $Clock.ElapsedMilliseconds))
+                if (!$ready.Wait([int]$remaining) -or $ready.GetAwaiter().GetResult() -cne 'ready') {
+                    throw 'The task-owned settlement control did not become ready.'
+                }
+                $output = $control.StandardOutput.ReadToEndAsync()
+                $birth = Get-ControlBirth $control
+                $rows = [System.Collections.Generic.List[string]]::new()
+                $rejected = $false
+                $limit = if ($kind -ceq 'persistent') {
+                    [Math]::Min($OperationLimit, $Clock.ElapsedMilliseconds + 5000)
+                } else { $OperationLimit }
+                try {
+                    Join-AccountProcesses $Sid $Clock $limit | ForEach-Object { $rows.Add($_) }
+                } catch { $rejected = $true }
+                if ($rows.Count -ne 1 -or !$rows[0].StartsWith('[windows-standard-user-settlement] ')) {
+                    throw 'Missing task-owned settlement control receipt.'
+                }
+                $result = $rows[0].Substring('[windows-standard-user-settlement] '.Length) | ConvertFrom-Json
+                if ($result.witnessed -lt 1) { throw 'The settlement control did not witness a live identity.' }
+                if ($kind -ceq 'natural') {
+                    if ($rejected -or $result.outcome -cne 'settled' -or $result.naturalExits -lt 1 -or $result.remaining -ne 0) {
+                        throw 'The task-owned natural exit control did not settle.'
+                    }
+                } else {
+                    if (!$rejected -or $result.outcome -cne 'still-running' -or $control.HasExited -or
+                        (Get-ControlBirth $control) -ne $birth) {
+                        throw 'The task-owned persistent control did not retain its expected refusal.'
+                    }
+                    # Release only this fixture's input; the production join never
+                    # signals or kills a process to manufacture a successful result.
+                    $control.StandardInput.Close()
+                    $remaining = [Math]::Max(0, [Math]::Min(5000, $OperationLimit - $Clock.ElapsedMilliseconds))
+                    if (!$control.WaitForExit([int]$remaining)) { throw 'The released control did not exit.' }
+                    Join-AccountProcesses $Sid $Clock $OperationLimit | Out-Null
+                }
+                if (!$control.HasExited -or $control.ExitCode -ne 0 -or !$output.Wait(1000) -or !$errors.Wait(1000) -or
+                    $output.GetAwaiter().GetResult().Length -ne 0 -or $errors.GetAwaiter().GetResult().Length -ne 0) {
+                    throw 'The task-owned settlement control did not close cleanly.'
+                }
+                Write-Output ('[windows-standard-user-control] ' + (@{
+                    schema = 'windows-standard-user-control-v1'; control = $kind
+                    witnessed = $result.witnessed; naturalExits = $result.naturalExits
+                    expectedOutcome = $result.outcome; released = $true
+                } | ConvertTo-Json -Compress))
+            } finally {
+                if ($control) {
+                    try { $control.StandardInput.Close() } catch { }
+                    $control.Dispose()
+                }
+            }
+        }
+    } finally {
+        $Start.RedirectStandardInput = $false
+        $Start.ArgumentList.Clear()
+        foreach ($argument in $arguments) { $Start.ArgumentList.Add($argument) }
+    }
+}
+
 if ($Child) {
     try {
         $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -467,16 +671,20 @@ try {
         $start.ArgumentList.Add('-Skill')
         $start.ArgumentList.Add($Skill)
     }
+    $operationLimit = if ($SdkPathProbe) { 180000 } else { 1500000 }
+    $operationClock = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($full) { Test-AccountProcessSettlement $start $sid $operationClock $operationLimit }
+    if ($operationClock.ElapsedMilliseconds -ge $operationLimit) { throw 'The account operation budget is exhausted.' }
     $process = [System.Diagnostics.Process]::Start($start)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    if ($SdkPathProbe) {
-        if (!$process.WaitForExit(180000)) { throw 'SDK path diagnostic exceeded three minutes.' }
-    } elseif (!$process.WaitForExit(1500000)) {
+    $remainingOperation = [Math]::Max(0, $operationLimit - $operationClock.ElapsedMilliseconds)
+    if (!$process.WaitForExit([int]$remainingOperation)) {
+        if ($SdkPathProbe) { throw 'SDK path diagnostic exceeded three minutes.' }
         throw 'Standard-user qualification exceeded twenty-five minutes.'
     }
     if ($process.ExitCode -ne 0) { throw "Standard-user qualification exited $($process.ExitCode)." }
-    if (@(Get-AccountProcesses $sid).Count -ne 0) { throw 'Standard-user child processes survived the tests.' }
+    Join-AccountProcesses $sid $operationClock $operationLimit
     $targetProfile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     if ($targetProfile.Count -ne 1) { throw 'The exact test profile is unavailable.' }
     $receiptPath = Join-Path (Join-Path $targetProfile[0].LocalPath $RunName) 'result.json'
@@ -504,10 +712,21 @@ try {
         if ($account) {
             $sid = $account.SID.Value
             if ((Get-LocalUser -Name $account.Name).SID.Value -cne $sid) { throw 'Ephemeral account SID changed.' }
-            if ($process -and !$process.HasExited) { $process.Kill($true); $process.WaitForExit(10000) | Out-Null }
+            $launcherTreeTermination = $false
+            if ($process -and !$process.HasExited) {
+                if (!$failure) { $failure = 'The launcher remained live after apparent completion.' }
+                $process.Kill($true)
+                $launcherTreeTermination = $true
+                $process.WaitForExit(10000) | Out-Null
+            }
             # Parent exit does not prove descendant settlement. This fresh SID is
             # exclusive to this job; inspect and settle its remaining processes.
-            foreach ($remaining in @(Get-AccountProcesses $sid)) {
+            $cleanupProcesses = @(Get-AccountProcesses $sid)
+            $terminationRequests = 0
+            if (!$failure -and $cleanupProcesses.Count -ne 0) {
+                $failure = 'New standard-user processes appeared after the settlement gate.'
+            }
+            foreach ($remaining in $cleanupProcesses) {
                 $held = $null
                 try {
                     try {
@@ -533,6 +752,7 @@ try {
                     # Kill reuses this held handle, so PID reuse cannot redirect
                     # termination to an unrelated successor after the SID check.
                     $held.Kill()
+                    $terminationRequests++
                 } finally {
                     if ($held) { $held.Dispose() }
                 }
@@ -558,6 +778,13 @@ try {
                 @(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").Count -ne 0) {
                 throw 'The exact test account/profile remains after native cleanup.'
             }
+            $cleanupReceipt = @{
+                schema = 'windows-standard-user-cleanup-v1'; observed = $cleanupProcesses.Count
+                terminationRequests = $terminationRequests; notRequested = $cleanupProcesses.Count - $terminationRequests
+                launcherTreeTermination = $launcherTreeTermination
+                remaining = 0; profileLoaded = $false
+            } | ConvertTo-Json -Compress
+            Write-Output "[windows-standard-user-cleanup] $cleanupReceipt"
             Write-Output 'Removed the exact ephemeral account and unloaded profile; no matching identity remains.'
         }
     } catch { $cleanupFailure = $_ }
