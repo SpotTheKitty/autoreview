@@ -142,6 +142,8 @@ See [the redesign specification](SPEC.md) for compatibility, cross-platform test
 
 The capture diagnostic computes content SHA-256 and verifies the Git blob ID during one read from Git. To compare release executables on the same 128 MiB fixture, run `node scripts/measure-capture.mjs <first-binary> <second-binary>`. Each measurement checks the complete manifest.
 
+To measure a one-pass staged dry run on Linux or macOS, run `node scripts/measure-review.mjs <binary> <git-binary> --local-plan 16`. The fixture replaces 16 MiB of tracked text with 16 MiB of new text. It reports frozen bytes, elapsed time and sampled parent memory, and checks that the source, index and prior outputs survive without a reviewer call.
+
 ## Qualify a reviewer
 
 Build with Rust 1.88 or newer using `cargo build --locked --release`. To compare the native executable with the shipped v0.9.1 helper, run the qualification driver.
