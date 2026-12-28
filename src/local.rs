@@ -1,5 +1,6 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
 mod index;
+mod patch;
 mod sparse;
 
 use crate::commit::{Candidate, Repository, oid_ok, verify_object};
@@ -217,6 +218,20 @@ impl Change {
         String::from_utf8(bytes).map_err(io::Error::other)
     }
 
+    fn append_patch(&self, patches: &Spool, target: &mut Spool) -> io::Result<()> {
+        let mut source = patches.reader()?;
+        source.seek(io::SeekFrom::Start(self.patch.start as u64))?;
+        let count = target.append_text(
+            crate::spool::TextKind::Source,
+            source.take(self.patch.len() as u64),
+            |_| {},
+        )?;
+        if count != self.patch.len() {
+            return Err(io::Error::other("incomplete frozen local patch"));
+        }
+        Ok(())
+    }
+
     fn ordinary_text(&self) -> bool {
         !self.binary_deletion
             && [&self.old_mode, &self.new_mode]
@@ -354,18 +369,7 @@ fn changes(
             },
         ));
     }
-    let mut line = Vec::new();
-    let next_line = |input: &mut _, line: &mut Vec<u8>| -> io::Result<()> {
-        line.clear();
-        Read::take(input, limit as u64 + 1).read_until(b'\n', line)?;
-        if line.len() > limit {
-            return Err(io::Error::other(
-                "local patch exceeds the native capture limit",
-            ));
-        }
-        Ok(())
-    };
-    next_line(&mut input, &mut line)?;
+    let mut units = patch::Units::new(input);
     for (path, sensitive, kind, mut change) in queue {
         let stats: Vec<_> = fields.next().ok_or_else(bad)?.splitn(3, '\t').collect();
         let deletion = kind == "D"
@@ -381,31 +385,27 @@ fn changes(
         {
             return Err(bad());
         }
-        // A type transition has two consecutive patch headers. Git prefixes hunk
-        // content, so a bare "diff --git " starts the next patch unit.
-        let mut body = Vec::new();
-        for _ in 0..if kind == "T" { 2 } else { 1 } {
-            if !line.starts_with(b"diff --git ") {
-                return Err(bad());
-            }
-            loop {
-                if line.len() > limit - body.len() {
-                    return Err(io::Error::other(
-                        "local patch exceeds the native capture limit",
-                    ));
-                }
-                body.extend_from_slice(&line);
-                next_line(&mut input, &mut line)?;
-                if line.is_empty() || line.starts_with(b"diff --git ") {
-                    break;
-                }
-            }
-        }
-        let patch = text(body)?;
-        if sensitive {
-            omitted.insert(path.to_owned());
+        change.binary_deletion = deletion && stats[..2] == ["-", "-"];
+        units.begin(kind == "T")?;
+        let start = patches.len();
+        if !sensitive && change.ordinary_text() {
+            // Validate text as it arrives. Only a private spool range survives this read.
+            patches.append_text(crate::spool::TextKind::Source, &mut units, |_| {})?;
         } else {
-            change.binary_deletion = deletion && stats[..2] == ["-", "-"];
+            let mut bytes = Vec::new();
+            (&mut units)
+                .take(limit as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err(io::Error::other(
+                    "local patch exceeds the native capture limit",
+                ));
+            }
+            let patch = text(bytes)?;
+            if sensitive {
+                omitted.insert(path.to_owned());
+                continue;
+            }
             if change.binary_deletion
                 && patch
                     .lines()
@@ -415,15 +415,14 @@ fn changes(
                     "binary deletion must contain only Git metadata",
                 ));
             }
-            let start = patches.len();
             patches.append(&patch)?;
-            change.patch = start..patches.len();
-            if result.insert(path.to_owned(), change).is_some() {
-                return Err(bad());
-            }
+        }
+        change.patch = start..patches.len();
+        if result.insert(path.to_owned(), change).is_some() {
+            return Err(bad());
         }
     }
-    if !line.is_empty() || fields.next().is_some() {
+    if !units.finished()? || fields.next().is_some() {
         return Err(bad());
     }
     Ok(result)
@@ -1220,13 +1219,16 @@ pub fn capture(
         let ordinary =
             !new && matches!((a, b), (Some(c), None) | (None, Some(c)) if c.ordinary_text());
         let start = evidence.len();
-        let remaining = if ordinary {
-            limit
-        } else {
-            limit - bounded_bytes
-        };
-        let staged_patch = a.map(|c| c.patch_text(&patches)).transpose()?;
-        let unstaged_patch = b.map(|c| c.patch_text(&patches)).transpose()?;
+        let remaining = limit - bounded_bytes;
+        if !ordinary
+            && a.map_or(0, |c| c.patch.len())
+                .saturating_add(b.map_or(0, |c| c.patch.len()))
+                > limit
+        {
+            return Err(io::Error::other(
+                "local candidate exceeds the native capture limit",
+            ));
+        }
         if a.is_some_and(Change::pin_only) || b.is_some_and(Change::pin_only) {
             single_line_paths.insert(path.clone());
         }
@@ -1264,18 +1266,14 @@ pub fn capture(
                 "staged deletion was re-added outside untracked membership",
             ));
         }
-        if let (Some(c), Some(patch)) = (
-            a.filter(|_| layer != Layer::Working),
-            staged_patch.as_deref(),
-        ) {
+        if let Some(c) = a.filter(|_| layer != Layer::Working) {
             span.section(evidence.len(), "staged diff", true);
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
             c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
-            evidence.append(patch)?;
+            c.append_patch(&patches, &mut evidence)?;
         }
-        let untracked_section;
-        let working_patch = if new {
+        let untracked_section = if new {
             let content = working
                 .as_ref()
                 .and_then(|v| v.body.as_deref())
@@ -1293,12 +1291,11 @@ pub fn capture(
                     ));
                 }
             }
-            untracked_section = section;
-            Some(untracked_section.as_str())
+            Some(section)
         } else {
-            unstaged_patch.as_deref()
+            None
         };
-        if let Some(patch) = working_patch.filter(|_| layer != Layer::Index) {
+        if (new || b.is_some()) && layer != Layer::Index {
             span.section(
                 evidence.len(),
                 if new {
@@ -1318,23 +1315,33 @@ pub fn capture(
                     &mut evidence,
                 )?;
             }
-            evidence.append(patch)?;
+            if let Some(section) = &untracked_section {
+                evidence.append(section)?;
+            } else if let Some(change) = b {
+                change.append_patch(&patches, &mut evidence)?;
+            }
         }
-        if let (Some(c), Some(index_patch), Some(patch)) =
-            (a, staged_patch.as_deref(), working_patch)
-        {
+        if let Some(c) = a.filter(|_| new || b.is_some()) {
             let record = match mixed.entry(path.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
                         return Err(io::Error::other("staged and unstaged queues disagree"));
                     }
+                    let index_patch = c.patch_text(&patches)?;
+                    let working_patch = match &untracked_section {
+                        Some(section) => std::borrow::Cow::Borrowed(section.as_str()),
+                        None => std::borrow::Cow::Owned(
+                            b.ok_or_else(|| io::Error::other("missing mixed working patch"))?
+                                .patch_text(&patches)?,
+                        ),
+                    };
                     entry.insert(Record::freeze(
                         repo,
                         path,
                         &base,
                         c,
-                        (index_patch, patch),
+                        (&index_patch, &working_patch),
                         fresh.ok_or_else(|| io::Error::other("missing mixed working snapshot"))?,
                         remaining.saturating_sub(evidence.len() - start),
                     )?)
@@ -1361,12 +1368,12 @@ pub fn capture(
             ))?;
         }
         let span_bytes = evidence.len() - start;
-        if span_bytes > remaining {
-            return Err(io::Error::other(
-                "local candidate exceeds the native capture limit",
-            ));
-        }
         if !ordinary {
+            if span_bytes > remaining {
+                return Err(io::Error::other(
+                    "local candidate exceeds the native capture limit",
+                ));
+            }
             bounded_bytes += span_bytes;
         }
         files.push(span);
@@ -1416,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn tracked_text_queues_can_exceed_the_individual_capture_limit() {
+    fn tracked_patches_stream_past_the_limit_while_mixed_snapshots_stay_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         git(root, &["init", "-q", "--template="]);
@@ -1431,7 +1438,10 @@ mod tests {
         for path in paths {
             fs::write(
                 root.join(path),
-                format!("base\n{path} {}\n", "x".repeat(3200)),
+                format!(
+                    "base\n{path} {}\ndiff --git literal source payload 界",
+                    "x".repeat(3200)
+                ),
             )
             .unwrap();
         }
@@ -1446,6 +1456,12 @@ mod tests {
             reader.rewind().unwrap();
             let mut evidence = String::new();
             reader.read_to_string(&mut evidence).unwrap();
+            assert_eq!(
+                evidence
+                    .matches("+diff --git literal source payload 界\n\\ No newline at end of file")
+                    .count(),
+                paths.len()
+            );
             let mut rest = evidence.as_str();
             for (file, path) in candidate.files.iter().zip(paths) {
                 assert_eq!(file.path, path);
@@ -1454,7 +1470,9 @@ mod tests {
             assert_eq!(candidate.files.len(), 4);
         }
         fs::write(root.join("a.txt"), "oversize\n".repeat(1200)).unwrap();
-        assert!(capture(&repo, head, false, 8192).is_err());
+        assert!(capture(&repo, head.clone(), false, 8192).is_err()); // mixed snapshots remain bounded
+        git(root, &["reset", "-q", "HEAD", "--", "."]);
+        assert!(capture(&repo, head, false, 8192).unwrap().evidence.len() > 8192);
     }
 
     #[test]

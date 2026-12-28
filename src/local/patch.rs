@@ -1,0 +1,106 @@
+//! Frame one raw/numstat entry's patch body without retaining whole Git lines.
+use std::io::{self, BufRead, Read};
+
+pub(super) struct Units<R> {
+    input: R,
+    block: Vec<u8>,
+    offset: usize,
+    header: bool,
+    headers_left: usize,
+}
+
+impl<R: BufRead> Units<R> {
+    pub(super) fn new(input: R) -> Self {
+        Self {
+            input,
+            block: Vec::new(),
+            offset: 0,
+            header: false,
+            headers_left: 0,
+        }
+    }
+
+    fn fill(&mut self) -> io::Result<()> {
+        if self.offset == self.block.len() {
+            let line_start = self.block.is_empty() || self.block.ends_with(b"\n");
+            self.block.clear();
+            // Read across underlying buffers far enough to recognize the literal
+            // Git header, even when a single source line is larger than a block.
+            (&mut self.input)
+                .take(64 * 1024)
+                .read_until(b'\n', &mut self.block)?;
+            self.header = line_start && self.block.starts_with(b"diff --git ");
+            self.offset = 0;
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin(&mut self, type_change: bool) -> io::Result<()> {
+        self.fill()?;
+        if !self.header {
+            return Err(io::Error::other("cannot bind complete local Git patches"));
+        }
+        // A type change has two patch headers, for deletion and addition.
+        self.headers_left = if type_change { 2 } else { 1 };
+        Ok(())
+    }
+
+    pub(super) fn finished(&mut self) -> io::Result<bool> {
+        self.fill()?;
+        Ok(self.block.is_empty() && self.headers_left == 0)
+    }
+}
+
+impl<R: BufRead> Read for Units<R> {
+    fn read(&mut self, mut output: &mut [u8]) -> io::Result<usize> {
+        let available = output.len();
+        while !output.is_empty() {
+            self.fill()?;
+            if self.block.is_empty() {
+                if self.headers_left != 0 {
+                    return Err(io::Error::other("cannot bind complete local Git patches"));
+                }
+                break;
+            }
+            // Keep the first header of the next file buffered for begin().
+            if self.header {
+                if self.headers_left == 0 {
+                    break;
+                }
+                self.headers_left -= 1;
+                self.header = false;
+            }
+            let n = output.len().min(self.block.len() - self.offset);
+            output[..n].copy_from_slice(&self.block[self.offset..self.offset + n]);
+            self.offset += n;
+            output = &mut output[n..];
+        }
+        Ok(available - output.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor};
+
+    #[test]
+    fn only_real_line_starts_split_patch_units() {
+        let mut first = b"diff --git a/a b/a\n+".to_vec();
+        first.resize(first.len() - 1 + 64 * 1024, b'x');
+        first.extend_from_slice(b"diff --git inside a long added line\n");
+        let second = b"diff --git a/b b/b\ndeleted file mode 100644\n";
+        let third = b"diff --git a/b b/b\nnew file mode 120000\n";
+        let source = [&first[..], second, third].concat();
+        let mut units = Units::new(BufReader::with_capacity(3, Cursor::new(source)));
+        let mut body = Vec::new();
+        units.begin(false).unwrap();
+        units.read_to_end(&mut body).unwrap();
+        assert_eq!(body, first);
+        body.clear();
+        units.begin(true).unwrap();
+        units.read_to_end(&mut body).unwrap();
+        assert_eq!(body, [&second[..], third].concat());
+        assert!(units.finished().unwrap());
+    }
+}
