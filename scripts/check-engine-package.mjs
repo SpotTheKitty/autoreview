@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
+import {constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync} from "node:fs";
 import {rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {basename, dirname, join, resolve} from "node:path";
@@ -104,8 +104,18 @@ try {
     // Pi resolves its version, native modules and resources beside the binary.
     // Keep the vendor layout intact for a later hosted invocation.
     mkdirSync(retainBinary, {mode:0o700});
-    cpSync(dirname(binary),retainBinary,{recursive:true,force:false,errorOnExist:true,verbatimSymlinks:true});
-    assert.equal(execFileSync(join(retainBinary,basename(binary)),["--version"],{encoding:"utf8"}),version);
+    try {
+      // Newer Node releases reject copying onto the directory we just reserved.
+      // Its children are new destinations and retain the no-overwrite contract.
+      const source = dirname(binary);
+      for (const entry of readdirSync(source)) {
+        cpSync(join(source,entry),join(retainBinary,entry),{recursive:true,force:false,errorOnExist:true,verbatimSymlinks:true});
+      }
+      assert.equal(execFileSync(join(retainBinary,basename(binary)),["--version"],{encoding:"utf8"}),version);
+    } catch (error) {
+      await rm(retainBinary,{recursive:true,force:true,maxRetries:windows ? 5 : 0,retryDelay:150});
+      throw error;
+    }
   } else if (retainBinary) copyFileSync(binary,retainBinary,constants.COPYFILE_EXCL);
 } finally {
   // Every vendor child has exited. On Windows the asynchronous remover
