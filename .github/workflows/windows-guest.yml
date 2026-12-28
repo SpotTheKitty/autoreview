@@ -7,7 +7,7 @@ on:
         type: choice
         required: true
         default: command
-        options: [command, duplex, protected-skill, components, components-c, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile]
+        options: [command, duplex, protected-skill, components, components-c, capture-holder, gateway, gateway-inventory, git-runtime, standard-user, standard-user-git, standard-user-sdk-path, standard-user-cli, standard-user-registry, standard-user-compile, standard-user-prebuilt]
 
 permissions:
   contents: read
@@ -33,6 +33,7 @@ jobs:
                 (inputs.suite == 'standard-user-cli' && '85b5dee8c686336a1fb9c2aa75441af87fe99f6a') ||
                 (inputs.suite == 'standard-user-registry' && '2d4f0b31a0611b1cad9e67593824b4a0639ff942') ||
                 (inputs.suite == 'standard-user-git' && 'e31464527161671f91eb24b19b843bda7966460e') ||
+                (inputs.suite == 'standard-user-prebuilt' && '549be1ff8c91a310ea2b034b28d4c833144e19a2') ||
                 (inputs.suite == 'standard-user-compile' && '51b5aea6ab8740cca701894304f44a79f169e20e') ||
                 (inputs.suite == 'standard-user' && '51b5aea6ab8740cca701894304f44a79f169e20e') ||
                 ((inputs.suite == 'gateway' || inputs.suite == 'git-runtime') && '096d5b8ba27940bea801b0cb4cd5f2eca9902c58') ||
@@ -77,13 +78,13 @@ jobs:
           Remove-Item -LiteralPath $archive
           "QUALIFIED_MXC_SDK=$(Join-Path $inputRoot 'package')" >> $env:GITHUB_ENV
       - name: Activate the package manager declared by the Gateway
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile' && inputs.suite != 'standard-user-prebuilt'
         uses: ./.github/actions/setup-pnpm-store-cache
         with:
           node-version: 24.24.0
           cache-mode: "off"
       - name: Install frozen Gateway dependencies
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile' && inputs.suite != 'standard-user-prebuilt'
         run: pnpm install --frozen-lockfile
       - name: Measure native Windows capture holder
         if: inputs.suite == 'capture-holder'
@@ -206,7 +207,7 @@ jobs:
         # declarations are qualified separately by the Gateway's package CI.
         run: pnpm build:runtime
       - name: Prepare the public standard-user Rust toolchain
-        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-compile'
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-compile' || inputs.suite == 'standard-user-prebuilt'
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -267,7 +268,7 @@ jobs:
           $compiler.DirectoryName >> $env:GITHUB_PATH
           "QUALIFIED_RUSTC=$($compiler.FullName)" >> $env:GITHUB_ENV
       - name: Check out the standard-user qualification driver
-        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-sdk-path' || inputs.suite == 'standard-user-cli' || inputs.suite == 'standard-user-registry' || inputs.suite == 'standard-user-compile'
+        if: inputs.suite == 'standard-user' || inputs.suite == 'standard-user-git' || inputs.suite == 'standard-user-sdk-path' || inputs.suite == 'standard-user-cli' || inputs.suite == 'standard-user-registry' || inputs.suite == 'standard-user-compile' || inputs.suite == 'standard-user-prebuilt'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -277,6 +278,7 @@ jobs:
             scripts/check-windows-standard-user.ps1
             scripts/check-windows-mxc-sdk-path.mjs
             scripts/check-windows-compile-processes.ps1
+            scripts/check-windows-prebuilt-git.ps1
           sparse-checkout-cone-mode: false
       - name: Exercise the standard-user Windows guest contract
         if: inputs.suite == 'standard-user'
@@ -295,6 +297,16 @@ jobs:
         run: |
           & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
             -CompileProbe -Gateway $env:GITHUB_WORKSPACE `
+            -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
+            -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
+            -Rustc $env:QUALIFIED_RUSTC
+      - name: Exercise the prebuilt Rust fixture as the standard user
+        if: inputs.suite == 'standard-user-prebuilt'
+        timeout-minutes: 28
+        shell: pwsh
+        run: |
+          & ./.qualification/driver/scripts/check-windows-standard-user.ps1 `
+            -PrebuiltProbe -Gateway $env:GITHUB_WORKSPACE `
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source `
             -Rustc $env:QUALIFIED_RUSTC
@@ -336,7 +348,7 @@ jobs:
             -Node (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source `
             -Git (Get-Command git.exe -CommandType Application | Select-Object -First 1).Source
       - name: Exercise the selected Windows guest contract
-        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile'
+        if: inputs.suite != 'standard-user' && inputs.suite != 'standard-user-git' && inputs.suite != 'standard-user-sdk-path' && inputs.suite != 'components' && inputs.suite != 'components-c' && inputs.suite != 'capture-holder' && inputs.suite != 'gateway-inventory' && inputs.suite != 'standard-user-cli' && inputs.suite != 'standard-user-registry' && inputs.suite != 'standard-user-compile' && inputs.suite != 'standard-user-prebuilt'
         shell: pwsh
         env:
           OPENCLAW_E2E_MXC: "1"
