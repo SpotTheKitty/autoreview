@@ -26,7 +26,7 @@
 
 * Keep reviewer timeouts and interruption responsive while rendering large streamed messages. Output still masks credentials and escapes terminal controls before display.
 
-* Review prompts identify Auto Review as the owner of Git scope verification, so reviewers can assess captured evidence from an isolated workspace.
+* Each review pass identifies Auto Review as the owner of Git scope verification. Isolated reviewers assess the supplied evidence and can still report an incomplete review when that evidence is insufficient.
 
 * Local reviews honor the repository's `core.bigFileThreshold` when deciding whether a changed file can be reviewed as text.
 * Isolated Codex reviews share the operator's file login lock so concurrent reviews and account updates serialize credential writes.

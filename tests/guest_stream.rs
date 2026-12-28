@@ -118,6 +118,8 @@ impl Guest {
         assert_eq!(pass["timeout_owner"], "host");
         assert_eq!(pass["max_result_bytes"], 2_000_000);
         let prompt = pass["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Auto Review verifies Git scope"));
+        assert!(prompt.contains("Assess this pass from supplied evidence without a checkout"));
         assert_eq!(pass["prompt_bytes"], prompt.len());
         assert_eq!(pass["prompt_sha256"], hex::encode(Sha256::digest(prompt)));
         pass
@@ -174,7 +176,6 @@ fn reviews_an_explicit_non_main_branch_base() {
     let pass = guest.pass(1);
     let prompt = pass["prompt"].as_str().unwrap();
     assert!(prompt.contains("Branch: detached HEAD\n"));
-    assert!(prompt.contains("Review this pass alone. No checkout or questions"));
     assert!(prompt.contains("Unsupported/unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
@@ -401,12 +402,11 @@ fn binds_consecutive_passes_to_one_run_and_one_admitted_model() {
             assert!(prompt.contains(&format!("Pass {ordinal:04}/0002.\n")));
             for instruction in [
                 r#"Branch: "scope/note-\u2603""#,
-                "Review this pass alone",
                 "likelihood/impact vs fix cost",
                 "Smallest changed repo file:line",
                 "Only commit/author blame needs a verified raw-parent patch",
                 "No project runs or nested reviews",
-                "No checkout or questions",
+                "No questions",
                 "Read-only. Check external contracts",
                 "Unsupported/unfinished: incomplete",
                 "Uncertainty in overall_explanation",
