@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
+import {spawn, spawnSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync} from "node:fs";
+import {copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync} from "node:fs";
 import {createServer} from "node:http";
 import {basename, delimiter, dirname, join, resolve} from "node:path";
 
@@ -47,6 +47,41 @@ function firstUseConsumer(root, registry, expectedBuild) {
     assert.ok(!existsSync(join(project, "node_modules")), "npm exec installed in the consumer project");
     console.log(JSON.stringify({npm_exec:flags.includes("--offline") ? "offline-cache" : "first-use", target:expectedBuild.target}));
   };
+}
+
+function checkLauncherDiagnostics(launcher, consumer, wrapper, platform) {
+  const platformPath = join(consumer, "node_modules", ...platform.name.split("/"), "package.json");
+  const wrapperPath = join(dirname(launcher), "package.json");
+  const platformBytes = readFileSync(platformPath);
+  const wrapperBytes = readFileSync(wrapperPath);
+  function expectFailure(message, args = [launcher, "--version"]) {
+    const result = spawnSync(process.execPath, args, {cwd: consumer, encoding: "utf8"});
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.ok(result.stderr.includes(message), result.stderr);
+  }
+  try {
+    writeFileSync(platformPath, JSON.stringify({...platform, version: "0.0.0-mismatch"}));
+    expectFailure(`installed ${platform.name}@0.0.0-mismatch does not match wrapper version ${wrapper.version}`);
+    writeFileSync(platformPath, "{");
+    expectFailure(`cannot load ${platform.name} metadata`);
+    unlinkSync(platformPath);
+    const linuxHint = process.platform === "linux" ? " Linux npm binaries require glibc 2.36 or newer." : "";
+    expectFailure(`missing ${platform.name}@${wrapper.version}.${linuxHint}`);
+
+    // A leftover platform package cannot enable a target omitted from the release.
+    writeFileSync(platformPath, platformBytes);
+    const withoutHost = JSON.parse(wrapperBytes);
+    delete withoutHost.optionalDependencies[platform.name];
+    writeFileSync(wrapperPath, JSON.stringify(withoutHost));
+    // The published launcher also runs on Node releases before Object.hasOwn.
+    expectFailure(`npm release ${wrapper.version} has no binary for ${process.platform}-${process.arch}.`,
+      ["-e", "delete Object.hasOwn; require(process.argv[1])", launcher, "--version"]);
+  } finally {
+    writeFileSync(platformPath, platformBytes);
+    writeFileSync(wrapperPath, wrapperBytes);
+  }
 }
 
 export async function installWrapper({consumer,cache,wrapper,platform,artifacts,runDir}) {
@@ -109,6 +144,7 @@ export async function installWrapper({consumer,cache,wrapper,platform,artifacts,
   const selection=JSON.parse(await invocation(["exec","--offline","--","autoreview","skill","verify","--dir",skillDir],consumer,true));
   assert.deepEqual(selection.build,artifacts.build);
   const launcher = join(consumer,"node_modules",...name.split("/"),basename(wrapper.bin.autoreview));
+  checkLauncherDiagnostics(launcher, consumer, wrapper, platform);
   return {launcher, firstUseRoot};
 }
 

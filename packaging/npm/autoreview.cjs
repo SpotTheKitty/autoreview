@@ -2,18 +2,31 @@
 const { spawn } = require("node:child_process");
 const { dirname, join } = require("node:path");
 
+function fail(message) {
+  process.stderr.write(`autoreview: ${message}\n`);
+  process.exit(1);
+}
+
 const manifest = require("./package.json");
-const platformPackage = "@openclaw/autoreview-" + process.platform + "-" + process.arch;
+const target = process.platform + "-" + process.arch;
+const platformPackage = "@openclaw/autoreview-" + target;
+if (!Object.prototype.hasOwnProperty.call(manifest.optionalDependencies, platformPackage)) {
+  fail(`npm release ${manifest.version} has no binary for ${target}.`);
+}
 let executable;
 try {
   const entry = require.resolve(platformPackage + "/package.json");
-  if (require(entry).version !== manifest.version) {
-    throw new Error("version mismatch");
+  const installedVersion = require(entry).version;
+  if (installedVersion !== manifest.version) {
+    fail(`installed ${platformPackage}@${installedVersion} does not match wrapper version ${manifest.version}. Reinstall @openclaw/autoreview@${manifest.version} with optional dependencies enabled.`);
   }
   executable = join(dirname(entry), "bin", process.platform === "win32" ? "autoreview.exe" : "autoreview");
-} catch {
-  process.stderr.write(`autoreview: matching ${platformPackage}@${manifest.version} is missing; install with optional dependencies enabled or use a matching native archive.\n`);
-  process.exit(1);
+} catch (error) {
+  if (error.code !== "MODULE_NOT_FOUND") fail(`cannot load ${platformPackage} metadata: ${error.message}`);
+  const hint = process.platform === "linux"
+    ? "Linux npm binaries require glibc 2.36 or newer. On a supported host, install with optional dependencies enabled."
+    : "Install with optional dependencies enabled or use a matching native archive.";
+  fail(`missing ${platformPackage}@${manifest.version}. ${hint}`);
 }
 
 const child = spawn(executable, process.argv.slice(2), { stdio: "inherit" });

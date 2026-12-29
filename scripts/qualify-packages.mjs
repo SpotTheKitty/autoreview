@@ -112,12 +112,6 @@ try {
   const {launcher, firstUseRoot} = await installWrapper({consumer,cache:join(work,"install-cache"),wrapper:packedWrapper,platform:packedHost,
     artifacts:{wrapper:wrapperTar,platform:platformTar,build:info},runDir:work});
   assert.throws(() => execFileSync(process.execPath,[launcher,"--unsupported"],{cwd:consumer,stdio:"ignore"}),e=>e.status===1);
-  const installedPlatform=join(consumer,"node_modules","@openclaw","autoreview-"+platform,"package.json");
-  const original=readFileSync(installedPlatform);
-  writeFileSync(installedPlatform,JSON.stringify({...platformManifest,version:"0.0.0-mismatch"}));
-  assert.throws(()=>execFileSync(process.execPath,[launcher,"--version"],{cwd:consumer,stdio:"pipe"}),
-    e=>e.status===1 && e.stderr.toString().includes("matching "+prefix+platform));
-  writeFileSync(installedPlatform,original);
   const crate = `openclaw-autoreview-${version}`;
   const crateName = crate + ".crate";
   const cratePath = join(destination, crateName);
