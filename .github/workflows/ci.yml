@@ -352,10 +352,10 @@ jobs:
             env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" HOME="$install_root/keyring-home" \
               XDG_RUNTIME_DIR="$install_root/keyring-runtime" dbus-run-session -- bash -ec '
                 printf %s fixture-collection | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-                exec node scripts/check-native-review.mjs --keyring-smoke "$@"
+                exec node scripts/check-native-review.mjs --stock-keyring-smoke "$@"
               ' fixture "${keyring_args[@]}" || operator_exit=$?
           else
-            timed keyring node scripts/check-native-review.mjs --keyring-smoke "${keyring_args[@]}" || operator_exit=$?
+            timed keyring node scripts/check-native-review.mjs --stock-keyring-smoke "${keyring_args[@]}" || operator_exit=$?
           fi
           named_exit=0 hostname_exit=0 auth_exit=0
           timed named node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" || named_exit=$?

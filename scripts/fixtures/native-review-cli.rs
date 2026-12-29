@@ -246,6 +246,15 @@ fn main() {
     // On Linux the production preflight runs the selected installation in the
     // minimal sandbox. Qualify the real installed executable at its own path.
     let exec_help = args.len() == 2 && args[0] == "exec" && args[1] == "--help";
+    if behavior.starts_with("os-keyring-stock-") {
+        // The refused route can check CLI capabilities but must never run an
+        // authenticated review or a credential-changing command.
+        let sandbox_version = args.first().is_some_and(|a| a == "sandbox")
+            && args.split(|a| a == "--").nth(1).is_some_and(|a| a.len() == 2 && a[1] == "--version");
+        if !(exec_help || args == ["--version"] || sandbox_version) {
+            fs::write(env!("TEST_READY"), "unexpected keyring command").unwrap();
+        }
+    }
     if exec_help || (behavior.starts_with("login-") && !args.iter().any(|a| a == "exec")) {
         let home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(!home.join("auth.json").exists(), "credentialed Codex preflight");
@@ -271,6 +280,10 @@ fn main() {
             .args(args)
             .status()
             .unwrap();
+        if exec_help && status.success() && behavior.starts_with("os-keyring-stock-") {
+            fs::OpenOptions::new().write(true).create_new(true).open(env!("TEST_READY"))
+                .unwrap().write_all(b"keyring exec help").unwrap();
+        }
         fs::write(env!("TEST_DIAG"), format!("preflight {status}")).unwrap();
         std::process::exit(status.code().unwrap_or(1));
     }

@@ -13,6 +13,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { finishFixture, operatorShellChunk, removeFixture, selectedCodexSkill } from "./qualification.mjs";
+import { checkKeyringRefusal } from "./stock-keyring.mjs";
+
+test("a stock keyring refusal requires the exact pre-inference terminal status", () => {
+  const result = { code: 1, diagnostic: "requires --ignore-user-instructions", status: {
+    status: "reviewer_unavailable", reason: "codex_home_instructions_unsupported",
+    report_produced: false, reviewer_exit_code: null, timed_out: false,
+  } };
+  checkKeyringRefusal(result);
+  for (const change of [{ reason: "engine_failed" }, { report_produced: true },
+    { reviewer_exit_code: 1 }, { timed_out: true }, { status: "incomplete" }]) {
+    assert.throws(() => checkKeyringRefusal({ ...result, status: { ...result.status, ...change } }));
+  }
+});
 
 const body = "Read the complete installed instructions.\nThen report the finding.";
 const block = (path, contents = body, name = "autoreview") =>

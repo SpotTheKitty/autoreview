@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { assertShellToolsDisabled } from "./qualification.mjs";
+import { checkKeyringRefusal } from "./stock-keyring.mjs";
 
 // All identities and endpoints belong to this loopback fixture. The installed
 // CLI still owns policy lookup, refresh locking and credential replacement.
@@ -239,8 +240,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         if (supportsOmission) {
           assert.equal(readFileSync(ready, "utf8"), store);
         } else {
-          assert.equal(result.status.reason, "codex_home_instructions_unsupported");
-          assert.match(result.diagnostic, /--ignore-user-instructions/);
+          checkKeyringRefusal(result);
           assert.equal(existsSync(ready), false);
         }
         assert.equal(requests(), before);

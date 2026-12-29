@@ -1,4 +1,5 @@
 import { compareProducerHomes, withHostedKeychain } from "./fixtures/macos-keychain.mjs";
+import { checkKeyringRefusal, checkSavedKeyringLogin, verifyStockKeyringVendor } from "./fixtures/stock-keyring.mjs";
 import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
@@ -34,7 +35,8 @@ const input=process.argv.slice(2);
 const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
-const keyringOnly=input[0]==="--keyring-smoke";
+const stockKeyring=input[0]==="--stock-keyring-smoke";
+const keyringOnly=stockKeyring || input[0]==="--keyring-smoke";
 const replayOnly=input[0]==="--replay-smoke";
 const coreOnly=input[0]==="--core-suite";
 const captureOnly=input[0]==="--capture-suite";
@@ -75,6 +77,7 @@ const ready = join(root,"ready"), filename=join(repo,"discount.js");
 const jsonPath=join(root,"report.json"), statusPath=join(root,"status.json");
 const win=process.platform==="win32", suffix=win?".exe":"";
 let requests=0, delivered=0, fixtureError, active, primaryError, keyringReceipt;
+let httpRequests=0;
 const finding={title:"Restore the inclusive threshold",body:"An order of exactly 100 qualifies.",priority:"P2",confidence:1,
   category:"regression",code_location:{file_path:"discount.js",line:3},source_attribution:null};
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
@@ -97,6 +100,7 @@ function sendItem(res, msg) {
   res.end();
 }
 const server=createServer(async(req,res)=>{
+  httpRequests++;
   try {
     if (loginState.producerReply && (req.method !== "POST" || req.url !== "/v1/responses")) {
       res.writeHead(404).end(); return;
@@ -650,6 +654,7 @@ try {
       }
     }
     delete env.CODEX_API_KEY;
+    const stockVersion = stockKeyring ? verifyStockKeyringVendor(vendor, home, env) : undefined;
     const setup = { ...env, ...session, CODEX_HOME: external };
     writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
     await withHostedKeychain(home, setup, async inspectHomes => {
@@ -687,6 +692,20 @@ try {
         for (const store of ["keyring","auto"]) {
           writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
           assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
+          if (stockKeyring) {
+            checkSavedKeyringLogin(vendor, home, setup);
+            const prior = Buffer.from('{"previous":"saved review"}\n');
+            writeFileSync(jsonPath, prior);
+            const before = httpRequests;
+            const result = await review("os-keyring-stock-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
+            checkKeyringRefusal(result);
+            assert.equal(httpRequests, before, "refused review contacted the loopback service");
+            assert.equal(readFileSync(ready, "utf8"), "keyring exec help", "expected only a successful Codex help probe");
+            assert.deepEqual(readFileSync(jsonPath), prior);
+            assert.ok(!existsSync(join(external, "auth.json")), "refused review wrote a file credential");
+            checkSavedKeyringLogin(vendor, home, setup);
+            continue;
+          }
           const before = requests;
           let observed = 0;
           let homeStatus;
@@ -733,7 +752,10 @@ try {
         ]);
       }
     });
-    keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", isolated_requests: 4, logged_out: true };
+    keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], logged_out: true,
+      ...(stockKeyring ? { vendor: stockVersion, status: "reviewer_unavailable",
+        reason: "codex_home_instructions_unsupported", review_requests: 0, previous_report_preserved: true }
+        : { status: "findings", finding: "discount.js:3", isolated_requests: 4 }) };
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   // Exercise argument overrides through a completed review with the installed Codex CLI.
