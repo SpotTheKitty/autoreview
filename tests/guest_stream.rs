@@ -201,7 +201,11 @@ fn reviews_an_explicit_non_main_branch_base() {
     assert!(prompt.contains("Unsupported/unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
     guest.send(&response(&pass, "selected", CLEAN));
-    assert_eq!(guest.finish(0)["status"]["report_produced"], true);
+    let terminal = guest.finish(0);
+    let status = &terminal["status"];
+    assert_eq!(status["report_produced"], true);
+    assert!(status.get("build").is_none());
+    assert!(status.get("reviewed_scope").is_none());
 }
 
 #[test]

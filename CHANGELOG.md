@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* CLI status files record the captured review scope and, when readable, the executable's build and digest. Existing guest terminal envelopes keep their fields and size limit.
+
 * The npm launcher identifies unsupported operating systems and architectures, missing platform packages and version mismatches. On Linux it reports the minimum glibc version when the binary package is missing.
 
 * Invalid review timeouts and pass counts identify the option and exit with status 2. A valid command-line override replaces an invalid environment default.

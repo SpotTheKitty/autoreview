@@ -521,6 +521,8 @@ struct Status<'a> {
     engine: reviewer::Engine,
     effective_models: Vec<String>,
     terminal: Option<&'a mut crate::guest_stream::Terminal>,
+    executable_sha256: Option<String>,
+    reviewed_scope: Option<Value>,
 }
 impl Status<'_> {
     fn write(
@@ -541,6 +543,12 @@ impl Status<'_> {
         }
         if !self.effective_models.is_empty() {
             envelope["effective_models"] = json!(self.effective_models);
+        }
+        if let Some(digest) = &self.executable_sha256 {
+            envelope["build"] = crate::skill::build_info(digest);
+        }
+        if let Some(scope) = &self.reviewed_scope {
+            envelope["reviewed_scope"] = scope.clone();
         }
         if let Some(terminal) = &mut self.terminal {
             terminal.status = Some(envelope);
@@ -681,22 +689,33 @@ impl<'a> Backend<'a> {
     }
 }
 pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) -> io::Result<u8> {
-    run_with_repository(args, signal, output, None, || {
+    run_with_repository(args, signal, output, Delivery::Cli, || {
         Repository::open(&env::current_dir()?)
     })
+}
+
+pub(crate) enum Delivery<'a> {
+    Cli,
+    #[cfg(unix)]
+    FileGuest,
+    StreamGuest(
+        &'a mut crate::guest_stream::Terminal,
+        &'a crate::guest_stream::Output,
+    ),
 }
 
 pub(crate) fn run_with_repository(
     args: &[String],
     signal: &AtomicUsize,
     output: &mut dyn io::Write,
-    guest: Option<(
-        &mut crate::guest_stream::Terminal,
-        &crate::guest_stream::Output,
-    )>,
+    delivery: Delivery<'_>,
     open: impl FnOnce() -> io::Result<Repository>,
 ) -> io::Result<u8> {
-    let (terminal, stream_output) = guest.unzip();
+    let cli_receipt = matches!(delivery, Delivery::Cli);
+    let (terminal, stream_output) = match delivery {
+        Delivery::StreamGuest(terminal, output) => (Some(terminal), Some(output)),
+        _ => (None, None),
+    };
     let stream_guest = stream_output.is_some();
     let Some(mut opt) = Options::parse(args, output, stream_guest)? else {
         return Ok(0);
@@ -768,9 +787,16 @@ pub(crate) fn run_with_repository(
         engine,
         effective_models: Vec::new(),
         terminal,
+        executable_sha256: None,
+        reviewed_scope: None,
     };
     if !opt.dry {
         status.outputs.clear_status()?;
+    }
+    let record_scope = cli_receipt && !opt.dry && status.outputs.status.is_some();
+    if record_scope && opt.preflight.is_none() {
+        // An execute-only binary can still complete an ordinary review.
+        status.executable_sha256 = crate::skill::executable_digest().ok();
     }
     let initial = match repo.snapshot(signal, matches!(opt.mode.as_str(), "local" | "auto")) {
         Err(_) if !opt.dry && reviewer::interrupted(signal).is_err() => {
@@ -857,6 +883,23 @@ pub(crate) fn run_with_repository(
         return status.failed(failure, None);
     }
     let candidate = captured?;
+    if record_scope {
+        let (base, head) = if opt.mode == "local" {
+            // An unborn base carries a private symbolic ref, not an object ID.
+            (
+                Some(candidate.commit.as_str()).filter(|oid| crate::commit::oid_ok(oid)),
+                None,
+            )
+        } else {
+            (candidate.parent.as_deref(), Some(candidate.commit.as_str()))
+        };
+        status.reviewed_scope = Some(json!({
+            "mode": opt.mode,
+            "base": base,
+            "head": head,
+            "source_evidence_sha256": hex::encode(candidate.evidence.digest()),
+        }));
+    }
     if !candidate.images.is_empty() && engine != reviewer::Engine::Codex {
         return Err(io::Error::other("image review requires the Codex engine"));
     }
@@ -870,7 +913,10 @@ pub(crate) fn run_with_repository(
                 "preflight export requires a nonempty frozen 40-hex branch range",
             ));
         }
-        Some(crate::preflight::version()?)
+        let digest = crate::skill::executable_digest()?;
+        let version = crate::preflight::version(&digest);
+        status.executable_sha256 = Some(digest);
+        Some(version)
     } else {
         None
     };
