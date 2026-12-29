@@ -21,6 +21,7 @@ test("a stock keyring refusal requires the exact pre-inference terminal status",
     report_produced: false, reviewer_exit_code: null, timed_out: false,
   } };
   checkKeyringRefusal(result);
+  assert.throws(() => checkKeyringRefusal({ ...result, status: null }), /fresh terminal status/);
   for (const change of [{ reason: "engine_failed" }, { report_produced: true },
     { reviewer_exit_code: 1 }, { timed_out: true }, { status: "incomplete" }]) {
     assert.throws(() => checkKeyringRefusal({ ...result, status: { ...result.status, ...change } }));

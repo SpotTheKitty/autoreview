@@ -30,6 +30,7 @@ export function checkSavedKeyringLogin(vendor, home, env) {
 
 export function checkKeyringRefusal(result) {
   assert.equal(result.code, 1, result.diagnostic);
+  assert.ok(result.status, "refused review did not write a fresh terminal status");
   assert.equal(result.status.status, "reviewer_unavailable");
   assert.equal(result.status.reason, "codex_home_instructions_unsupported");
   assert.equal(result.status.report_produced, false);

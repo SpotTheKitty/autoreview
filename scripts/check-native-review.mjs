@@ -696,6 +696,7 @@ try {
             checkSavedKeyringLogin(vendor, home, setup);
             const prior = Buffer.from('{"previous":"saved review"}\n');
             writeFileSync(jsonPath, prior);
+            rmSync(statusPath, { force: true });
             const before = httpRequests;
             const result = await review("os-keyring-stock-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
             checkKeyringRefusal(result);
